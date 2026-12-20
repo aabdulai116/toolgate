@@ -11,3 +11,6 @@ __pycache__/
 
 # macOS
 .DS_Store
+
+# Built by servers/sql/seed_db.py
+servers/sql/sample.db

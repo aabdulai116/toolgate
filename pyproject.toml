@@ -1,5 +1,5 @@
 [tool.pytest.ini_options]
 # Each server is a single module run as a script, so tests import it by
 # putting its folder on the path instead of packaging it.
-pythonpath = ["servers/notes"]
+pythonpath = ["servers/notes", "servers/sql"]
 testpaths = ["servers"]
