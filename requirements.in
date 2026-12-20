@@ -1,0 +1,3 @@
+# Direct dependencies, pinned. requirements.txt is the full locked list.
+mcp==2.3.0
+pytest==9.2.0
