@@ -1,0 +1,20 @@
+import subprocess
+import sys
+from pathlib import Path
+
+GATEWAY_SCRIPT = Path(__file__).parents[1] / "gateway_server.py"
+
+
+def test_bad_config_exits_with_one_clear_line(tmp_path):
+    bad_config = tmp_path / "toolgate.yaml"
+    bad_config.write_text("servers: []\n", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(GATEWAY_SCRIPT)],
+        env={"TOOLGATE_CONFIG": str(bad_config), "PATH": ""},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "config error" in result.stderr
+    assert "Traceback" not in result.stderr

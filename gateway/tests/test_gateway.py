@@ -230,3 +230,48 @@ async def test_works_end_to_end_through_an_mcp_client(real_upstreams):
         result = await client.call_tool("notes_search", {"query": "failover"})
     assert not result.is_error
     assert result.structured_content["result"][0]["name"] == "incident-2026-03-db-failover"
+
+
+async def test_unknown_tool_names_do_not_flood_the_servers():
+    upstream = FakeUpstream()
+    gateway = make_gateway({"one": lambda: upstream})
+    await gateway.list_tools()
+    for index in range(20):
+        await gateway.call_tool(f"one_made_up_{index}", {})
+    # One list for list_tools, at most one more for the unknown names.
+    assert upstream.list_requests <= 2
+
+
+async def test_empty_next_cursor_ends_the_list():
+    class EmptyCursorUpstream(FakeUpstream):
+        async def list_tools(self, cursor=None):
+            self.list_requests += 1
+            tool = types.Tool(name="t", input_schema={"type": "object"})
+            return types.ListToolsResult(tools=[tool], next_cursor="")
+
+    upstream = EmptyCursorUpstream()
+    gateway = make_gateway({"one": lambda: upstream})
+    tools = await gateway.list_tools()
+    assert [tool.name for tool in tools] == ["one_t"]
+    assert upstream.list_requests == 1
+
+
+async def test_server_that_comes_back_appears_after_the_refresh_interval(real_upstreams):
+    sql_state = {"down": True}
+
+    def connect_sql():
+        if sql_state["down"]:
+            return FakeUpstream(down=True)
+        return real_upstreams["sql"]()
+
+    gateway = make_gateway({"notes": real_upstreams["notes"], "sql": connect_sql})
+    first = await gateway.list_tools()
+    assert "sql_query" not in [tool.name for tool in first]
+
+    sql_state["down"] = False
+    within_interval = await gateway.list_tools()
+    assert "sql_query" not in [tool.name for tool in within_interval]
+
+    gateway.min_refresh_interval_seconds = 0
+    after_interval = await gateway.list_tools()
+    assert "sql_query" in [tool.name for tool in after_interval]

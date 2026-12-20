@@ -8,6 +8,7 @@ an MCP client to the tool servers at the same time.
 
 import logging
 import os
+import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel.server import Server
 from mcp.shared.exceptions import MCPError
 
-from gateway_config import GatewayConfig, UpstreamServer, load_config
+from gateway_config import ConfigError, GatewayConfig, UpstreamServer, load_config
 
 # The gateway talks to tool servers in the stateless MCP version, so each
 # forwarded call stands on its own and no session has to be kept alive.
@@ -30,6 +31,9 @@ UPSTREAM_PROTOCOL_VERSION = "2026-07-28"
 
 # Guards against a broken server that keeps returning a next page forever.
 MAX_TOOL_LIST_PAGES = 20
+
+# The gateway asks the tool servers for their tools at most this often.
+MIN_REFRESH_INTERVAL_SECONDS = 5.0
 
 DEFAULT_CONFIG_PATH = Path(__file__).parent.parent / "toolgate.yaml"
 
@@ -64,6 +68,22 @@ class Gateway:
         # call to one of them gets a clear "unavailable" error instead of
         # "unknown tool".
         self.tools_by_server: dict[str, list[types.Tool]] = {}
+        # Without this limit, every tools/list request, and every call to a
+        # made-up tool name, would make the gateway ask every server again,
+        # so one caller could flood all the tool servers through the gateway.
+        self.min_refresh_interval_seconds = MIN_REFRESH_INTERVAL_SECONDS
+        self.last_refresh_started: float | None = None
+
+    async def refresh_if_stale(self) -> None:
+        now = time.monotonic()
+        if self.last_refresh_started is not None:
+            age = now - self.last_refresh_started
+            if age < self.min_refresh_interval_seconds:
+                return
+        # Set before the refresh, so requests that arrive while it runs don't
+        # start refreshes of their own.
+        self.last_refresh_started = now
+        await self.refresh_tools()
 
     def connect_http(self, server: UpstreamServer) -> AbstractAsyncContextManager[Any]:
         return Client(
@@ -102,7 +122,8 @@ class Gateway:
                 page = await client.list_tools(cursor=cursor)
                 tools.extend(page.tools)
                 cursor = page.next_cursor
-                if cursor is None:
+                # Treat an empty string like a missing cursor: no more pages.
+                if not cursor:
                     return tools
         raise RuntimeError(f"{server.name} returned more than {MAX_TOOL_LIST_PAGES} pages of tools")
 
@@ -136,15 +157,15 @@ class Gateway:
         return Route(server=server, tool_name=tool_name)
 
     async def list_tools(self) -> list[types.Tool]:
-        await self.refresh_tools()
+        await self.refresh_if_stale()
         return self.public_tools()
 
     async def call_tool(self, public_name: str, arguments: dict[str, Any]) -> types.CallToolResult:
         route = self.find_route(public_name)
         if route is None:
             # The agent may call a tool before ever listing, or a server may
-            # have been down at the last refresh. Refresh once and look again.
-            await self.refresh_tools()
+            # have been down at the last refresh. Refresh (if allowed) and look again.
+            await self.refresh_if_stale()
             route = self.find_route(public_name)
         if route is None:
             return error_result(f"unknown tool: {public_name!r}")
@@ -171,10 +192,14 @@ def build_server(gateway: Gateway) -> Server:
     async def handle_list_tools(
         ctx: ServerRequestContext, params: types.PaginatedRequestParams | None
     ) -> types.ListToolsResult:
+        # Agents may use the older handshake versions or 2026-07-28; logging
+        # it shows which ones real clients send.
+        logger.info("tools/list (agent MCP version %s)", ctx.protocol_version)
         tools = await gateway.list_tools()
         return types.ListToolsResult(tools=tools)
 
     async def handle_call_tool(ctx: ServerRequestContext, params: types.CallToolRequestParams) -> types.CallToolResult:
+        logger.info("tools/call %r (agent MCP version %s)", params.name, ctx.protocol_version)
         arguments = params.arguments
         if arguments is None:
             arguments = {}
@@ -190,7 +215,10 @@ def build_server(gateway: Gateway) -> Server:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     config_path = Path(os.environ.get("TOOLGATE_CONFIG", DEFAULT_CONFIG_PATH))
-    config = load_config(config_path)
+    try:
+        config = load_config(config_path)
+    except ConfigError as error:
+        raise SystemExit(f"config error: {error}") from None
     gateway = Gateway(config)
     server = build_server(gateway)
     host = "127.0.0.1"
