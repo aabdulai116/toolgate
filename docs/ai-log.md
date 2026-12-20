@@ -18,3 +18,6 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
 - 33 pytest tests, all passing.
 - For the ATTACH test, turned the authorizer off for one run and confirmed the attack then succeeded. That proves the test can actually fail.
 - Started each server and called it over real HTTP with the SDK's client. Both used MCP version 2026-07-28.
+- Done check: MCP Inspector 2.18.0 connected to both servers and called all four tools (`search`, `read`, `list_tables`, `query`). Passed.
+
+**Open question for Step 2:** Inspector connected with the older MCP version, 2025-11-25 (it labels this "legacy"), not 2026-07-28. Our servers accept both, so the check passed. But the gateway has to handle whichever version agents use, so we need to know which one Inspector and Claude Code use by default.
