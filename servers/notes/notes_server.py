@@ -58,6 +58,9 @@ def search(query: str) -> list[NoteMatch]:
         # Search the name too, so "on-call" finds the on-call note.
         if cleaned in name.lower() or cleaned in text.lower():
             snippet = first_matching_line(text, cleaned)
+            if not snippet:
+                # The match was in the name only, so show the note's title.
+                snippet = text.splitlines()[0][:MAX_SNIPPET_LENGTH]
             matches.append(NoteMatch(name=name, snippet=snippet))
     return matches
 

@@ -29,6 +29,12 @@ def test_search_returns_snippet_with_the_match():
     assert "handshake errors" in matches[0]["snippet"]
 
 
+def test_name_only_match_still_has_a_snippet():
+    # "2026-11-10" is in the note's name but not its text.
+    matches = search("2026-11-10")
+    assert matches[0]["snippet"] == "# Team meeting, November 10"
+
+
 def test_search_with_no_match_returns_empty_list():
     assert search("zzz-not-in-any-note") == []
 
