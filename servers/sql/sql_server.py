@@ -111,7 +111,8 @@ def query(sql: str) -> QueryResult:
         # Also catches ProgrammingError, which Python raises for more than
         # one statement in a single call.
         message = str(error)
-        if "not authorized" in message:
+        # SQLite words this two ways, depending on when the authorizer says no.
+        if "not authorized" in message or "authorization denied" in message:
             raise ToolError("only SELECT queries are allowed") from error
         if "interrupted" in message:
             raise ToolError(f"query took longer than {TIME_LIMIT_SECONDS:g} seconds") from error
@@ -125,7 +126,14 @@ def query(sql: str) -> QueryResult:
 
     result_rows = []
     for row in rows:
-        result_rows.append(list(row))
+        values = []
+        for value in row:
+            if isinstance(value, bytes):
+                # JSON can't carry raw bytes, so send them as hex text.
+                values.append(value.hex())
+            else:
+                values.append(value)
+        result_rows.append(values)
 
     return QueryResult(columns=columns, rows=result_rows, truncated=truncated)
 

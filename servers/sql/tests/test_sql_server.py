@@ -77,6 +77,26 @@ def test_attach_cannot_create_another_file(tmp_path):
     assert not other.exists()
 
 
+def test_vacuum_into_cannot_write_a_copy(tmp_path):
+    copy = tmp_path / "copy.db"
+    with pytest.raises(ToolError, match="only SELECT"):
+        query(f"VACUUM INTO '{copy}'")
+    assert not copy.exists()
+
+
+def test_bytes_come_back_as_hex_text():
+    result = query("SELECT X'00FF10' AS raw")
+    assert result["rows"] == [["00ff10"]]
+
+
+@pytest.mark.anyio
+async def test_mcp_client_can_receive_bytes_result():
+    # Raw bytes can't go into JSON, so before the fix this crashed the tool.
+    async with Client(mcp) as client:
+        result = await client.call_tool("query", {"sql": "SELECT randomblob(4)"})
+    assert not result.is_error
+
+
 def test_two_statements_are_refused():
     with pytest.raises(ToolError):
         query("SELECT 1; DELETE FROM orders")
