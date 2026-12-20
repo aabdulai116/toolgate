@@ -20,4 +20,9 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
 - Started each server and called it over real HTTP with the SDK's client. Both used MCP version 2026-07-28.
 - Done check: MCP Inspector 2.18.0 connected to both servers and called all four tools (`search`, `read`, `list_tables`, `query`). Passed.
 
+**Bug hunt before Step 2:** I asked for a review of everything so far. It found three problems in its own code, and wrote a failing test for each before fixing it:
+- sql-server crashed with a generic error on any query that returns raw bytes (for example `randomblob(4)`), because bytes can't be put into JSON. Bytes now come back as hex text.
+- `VACUUM INTO` was blocked (good), but SQLite worded the refusal differently, so the agent saw a confusing message. It now says "only SELECT queries are allowed".
+- notes `search` gave an empty snippet when the match was only in a note's name. It now shows the note's title.
+
 **Open question for Step 2:** Inspector connected with the older MCP version, 2025-11-25 (it labels this "legacy"), not 2026-07-28. Our servers accept both, so the check passed. But the gateway has to handle whichever version agents use, so we need to know which one Inspector and Claude Code use by default.
