@@ -1,0 +1,12 @@
+# Tool servers that the gateway sits in front of.
+# Each server's tools are shown to agents as <name>_<tool>, for example notes_search.
+servers:
+  - name: notes
+    url: http://127.0.0.1:8001/mcp
+  - name: sql
+    url: http://127.0.0.1:8002/mcp
+
+# How long to wait for one server's tool list before leaving it out.
+list_timeout_seconds: 2
+# How long to wait for one tool call. sql-server stops its own queries after 2 seconds.
+call_timeout_seconds: 10
