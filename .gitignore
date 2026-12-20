@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets stay out of git. An example file with fake values is fine.
+.env
+.env.*
+!.env.example
+
+# macOS
+.DS_Store
