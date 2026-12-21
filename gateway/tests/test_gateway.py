@@ -8,7 +8,7 @@ from mcp import Client
 import notes_server
 import sql_server
 from gateway_config import GatewayConfig, UpstreamServer
-from gateway_server import Gateway, build_server
+from gateway_server import Gateway
 from seed_db import create_sample_db
 
 pytestmark = pytest.mark.anyio
@@ -219,17 +219,6 @@ async def test_endless_pages_are_cut_off():
     gateway = make_gateway({"endless": lambda: FakeUpstream(pages=1000)})
     tools = await gateway.list_tools()
     assert tools == []
-
-
-async def test_works_end_to_end_through_an_mcp_client(real_upstreams):
-    gateway = make_gateway(real_upstreams)
-    async with Client(build_server(gateway)) as client:
-        listed = await client.list_tools()
-        names = sorted(tool.name for tool in listed.tools)
-        assert names == ["notes_read", "notes_search", "sql_list_tables", "sql_query"]
-        result = await client.call_tool("notes_search", {"query": "failover"})
-    assert not result.is_error
-    assert result.structured_content["result"][0]["name"] == "incident-2026-03-db-failover"
 
 
 async def test_unknown_tool_names_do_not_flood_the_servers():

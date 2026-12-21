@@ -23,7 +23,11 @@ from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel.server import Server
 from mcp.shared.exceptions import MCPError
 
+from audit_log import ALLOWED, BLOCKED, ERROR, AuditEntry, AuditLog
+from auth import AgentKeyMiddleware, agent_from_scope, input_size
 from gateway_config import ConfigError, GatewayConfig, UpstreamServer, load_config
+from policy import AgentPolicy, Policy, PolicyError, load_policy
+from rate_limit import RateLimiter
 
 # The gateway talks to tool servers in the stateless MCP version, so each
 # forwarded call stands on its own and no session has to be kept alive.
@@ -35,7 +39,14 @@ MAX_TOOL_LIST_PAGES = 20
 # The gateway asks the tool servers for their tools at most this often.
 MIN_REFRESH_INTERVAL_SECONDS = 5.0
 
-DEFAULT_CONFIG_PATH = Path(__file__).parent.parent / "toolgate.yaml"
+REPO_ROOT = Path(__file__).parent.parent
+DEFAULT_CONFIG_PATH = REPO_ROOT / "toolgate.yaml"
+DEFAULT_POLICY_PATH = REPO_ROOT / "policy.yaml"
+DEFAULT_AUDIT_DB_PATH = REPO_ROOT / "gateway" / "audit.db"
+
+# Upstream error text can echo parts of the tool's inputs, so only this much
+# of it goes into the audit log's reason column.
+MAX_REASON_LENGTH = 200
 
 logger = logging.getLogger("toolgate.gateway")
 
@@ -46,6 +57,14 @@ ConnectFn = Callable[[UpstreamServer], AbstractAsyncContextManager[Any]]
 class Route:
     server: UpstreamServer
     tool_name: str
+
+
+@dataclass(frozen=True)
+class ForwardResult:
+    result: types.CallToolResult
+    # Why the gateway itself failed the call (unknown tool, server down,
+    # timeout), or None when the call reached the tool server.
+    gateway_error: str | None
 
 
 def error_result(message: str) -> types.CallToolResult:
@@ -161,6 +180,10 @@ class Gateway:
         return self.public_tools()
 
     async def call_tool(self, public_name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+        forwarded = await self.forward_call(public_name, arguments)
+        return forwarded.result
+
+    async def forward_call(self, public_name: str, arguments: dict[str, Any]) -> ForwardResult:
         route = self.find_route(public_name)
         if route is None:
             # The agent may call a tool before ever listing, or a server may
@@ -168,42 +191,146 @@ class Gateway:
             await self.refresh_if_stale()
             route = self.find_route(public_name)
         if route is None:
-            return error_result(f"unknown tool: {public_name!r}")
+            return ForwardResult(error_result(f"unknown tool: {public_name!r}"), "unknown tool")
 
         server_name = route.server.name
         try:
             with anyio.fail_after(self.config.call_timeout_seconds):
                 async with self.connect(route.server) as client:
-                    return await client.call_tool(route.tool_name, arguments)
+                    result = await client.call_tool(route.tool_name, arguments)
+                    return ForwardResult(result, None)
         except TimeoutError:
             logger.warning("%s timed out on %s", server_name, route.tool_name)
-            return error_result(
-                f"the {server_name} server did not answer within {self.config.call_timeout_seconds:g} seconds"
-            )
+            message = f"the {server_name} server did not answer within {self.config.call_timeout_seconds:g} seconds"
+            return ForwardResult(error_result(message), "timeout")
         except MCPError as error:
             logger.warning("%s rejected %s: %r", server_name, route.tool_name, error)
-            return error_result(f"the {server_name} server rejected the call: {error}")
+            message = f"the {server_name} server rejected the call: {error}"
+            return ForwardResult(error_result(message), "rejected by tool server")
         except Exception as error:
             logger.warning("could not reach %s for %s: %r", server_name, route.tool_name, error)
-            return error_result(f"the {server_name} server is unavailable right now")
+            message = f"the {server_name} server is unavailable right now"
+            return ForwardResult(error_result(message), "tool server unavailable")
 
 
-def build_server(gateway: Gateway) -> Server:
+def agent_for_request(ctx: ServerRequestContext) -> AgentPolicy | None:
+    request = ctx.request
+    if request is None:
+        return None
+    return agent_from_scope(request.scope)
+
+
+def first_text(result: types.CallToolResult) -> str:
+    for block in result.content:
+        if isinstance(block, types.TextContent):
+            return block.text
+    return ""
+
+
+class Guard:
+    """The rules from policy.yaml, applied to each MCP request."""
+
+    def __init__(self, gateway: Gateway, audit_log: AuditLog, rate_limiter: RateLimiter | None = None):
+        self.gateway = gateway
+        self.audit_log = audit_log
+        if rate_limiter is None:
+            rate_limiter = RateLimiter()
+        self.rate_limiter = rate_limiter
+
+    async def list_tools(self, agent: AgentPolicy | None) -> list[types.Tool]:
+        if agent is None:
+            return []
+        # An agent sees only the tools it may use. The MCP spec allows the tool
+        # list to depend on who is asking.
+        allowed = []
+        for tool in await self.gateway.list_tools():
+            if agent.may_use(tool.name):
+                allowed.append(tool)
+        return allowed
+
+    async def call_tool(
+        self, agent: AgentPolicy | None, tool_name: str, arguments: dict[str, Any]
+    ) -> types.CallToolResult:
+        started = time.perf_counter()
+        size = input_size(arguments)
+
+        if agent is None:
+            # The key middleware stops these before they get here. This is a
+            # second lock on the same door, in case the gateway is ever run
+            # without it.
+            result = error_result("missing key")
+            await self.audit(None, tool_name, BLOCKED, "missing key", started, size)
+            return result
+
+        # The rate limit comes first, so blocked calls use up tokens too.
+        # Otherwise an agent could guess hidden tool names without limit.
+        if not self.rate_limiter.try_take(agent.name, agent.calls_per_minute):
+            wait = self.rate_limiter.seconds_until_next_token(agent.name)
+            message = (
+                f"rate limit reached: agent {agent.name!r} may make {agent.calls_per_minute} calls per minute; "
+                f"slow down and try again in {wait:.1f} seconds"
+            )
+            await self.audit(agent.name, tool_name, BLOCKED, "rate limited", started, size)
+            return error_result(message)
+
+        # Checked on every call, not only in the tool list, so an agent can't
+        # call a hidden tool by guessing its name. Unknown names get the same
+        # answer, so the reply doesn't reveal which hidden tools exist.
+        if not agent.may_use(tool_name):
+            await self.audit(agent.name, tool_name, BLOCKED, "not permitted", started, size)
+            return error_result(f"tool {tool_name!r} is not permitted for agent {agent.name!r}")
+
+        forwarded = await self.gateway.forward_call(tool_name, arguments)
+        result = forwarded.result
+        if forwarded.gateway_error is not None:
+            await self.audit(agent.name, tool_name, ERROR, forwarded.gateway_error, started, size)
+        elif result.is_error:
+            reason = "tool error: " + first_text(result)
+            await self.audit(agent.name, tool_name, ERROR, reason[:MAX_REASON_LENGTH], started, size)
+        else:
+            await self.audit(agent.name, tool_name, ALLOWED, None, started, size)
+        return result
+
+    async def audit(
+        self, agent_name: str | None, tool_name: str, outcome: str, reason: str | None, started: float, size: int
+    ) -> None:
+        entry = AuditEntry(
+            agent=agent_name,
+            method="tools/call",
+            tool=tool_name[:MAX_REASON_LENGTH],
+            outcome=outcome,
+            reason=reason,
+            duration_ms=(time.perf_counter() - started) * 1000,
+            input_bytes=size,
+        )
+        try:
+            await self.audit_log.write(entry)
+        except Exception:
+            # The call has already happened, so failing it now would not undo
+            # it. Log loudly instead; see design.md.
+            logger.exception("could not write audit row: %r", entry)
+
+
+def build_server(guard: Guard) -> Server:
     async def handle_list_tools(
         ctx: ServerRequestContext, params: types.PaginatedRequestParams | None
     ) -> types.ListToolsResult:
+        agent = agent_for_request(ctx)
+        agent_name = agent.name if agent is not None else None
         # Agents may use the older handshake versions or 2026-07-28; logging
         # it shows which ones real clients send.
-        logger.info("tools/list (agent MCP version %s)", ctx.protocol_version)
-        tools = await gateway.list_tools()
+        logger.info("tools/list by %s (agent MCP version %s)", agent_name, ctx.protocol_version)
+        tools = await guard.list_tools(agent)
         return types.ListToolsResult(tools=tools)
 
     async def handle_call_tool(ctx: ServerRequestContext, params: types.CallToolRequestParams) -> types.CallToolResult:
-        logger.info("tools/call %r (agent MCP version %s)", params.name, ctx.protocol_version)
+        agent = agent_for_request(ctx)
+        agent_name = agent.name if agent is not None else None
+        logger.info("tools/call %r by %s (agent MCP version %s)", params.name, agent_name, ctx.protocol_version)
         arguments = params.arguments
         if arguments is None:
             arguments = {}
-        return await gateway.call_tool(params.name, arguments)
+        return await guard.call_tool(agent, params.name, arguments)
 
     return Server(
         "toolgate",
@@ -212,19 +339,31 @@ def build_server(gateway: Gateway) -> Server:
     )
 
 
+def build_app(guard: Guard, policy: Policy, host: str = "127.0.0.1"):
+    server = build_server(guard)
+    app = server.streamable_http_app(host=host)
+    return AgentKeyMiddleware(app, policy, guard.audit_log)
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     config_path = Path(os.environ.get("TOOLGATE_CONFIG", DEFAULT_CONFIG_PATH))
+    policy_path = Path(os.environ.get("TOOLGATE_POLICY", DEFAULT_POLICY_PATH))
+    audit_path = Path(os.environ.get("TOOLGATE_AUDIT_DB", DEFAULT_AUDIT_DB_PATH))
     try:
         config = load_config(config_path)
     except ConfigError as error:
         raise SystemExit(f"config error: {error}") from None
+    try:
+        policy = load_policy(policy_path)
+    except PolicyError as error:
+        raise SystemExit(f"policy error: {error}") from None
     gateway = Gateway(config)
-    server = build_server(gateway)
+    guard = Guard(gateway, AuditLog(audit_path))
     host = "127.0.0.1"
     port = int(os.environ.get("PORT", "8000"))
-    app = server.streamable_http_app(host=host)
-    uvicorn.run(app, host=host, port=port)
+    logger.info("loaded %d agents from %s; audit log at %s", len(policy.agents), policy_path, audit_path)
+    uvicorn.run(build_app(guard, policy, host), host=host, port=port)
 
 
 if __name__ == "__main__":
