@@ -14,3 +14,7 @@ __pycache__/
 
 # Built by servers/sql/seed_db.py
 servers/sql/sample.db
+
+# Written by the gateway
+gateway/audit.db
+gateway/audit.db-*
