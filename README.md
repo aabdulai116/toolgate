@@ -1,8 +1,8 @@
 # ToolGate
 
-ToolGate is a gateway that sits between AI agents and the tool servers they use over MCP (Model Context Protocol). Agents connect to one address instead of to every tool server. The goal is for the gateway to check each agent's key, show it only the tools it may use, limit how fast it can call them, and record every call in an audit log.
+ToolGate is a gateway that sits between AI agents and the tool servers they use over MCP (Model Context Protocol). Agents connect to one address instead of to every tool server. The gateway checks each agent's key, shows it only the tools it may use, limits how fast it can call them, and records every call in an audit log.
 
-**Status: work in progress, Step 2 of 12.** The two tool servers and the gateway core are built. The gateway lists and forwards tools today, but it doesn't check keys yet. That comes in Step 3. The full plan is in [docs/PRD.md](docs/PRD.md).
+**Status: work in progress, Step 3 of 12.** Two Python tool servers and the gateway are built, with keys, tool permissions, rate limits and an audit log. Everything runs on one computer for now. The full plan is in [docs/PRD.md](docs/PRD.md).
 
 <!-- A 2 minute demo video goes here once the project is finished. -->
 
@@ -10,20 +10,21 @@ ToolGate is a gateway that sits between AI agents and the tool servers they use 
 
 ```mermaid
 flowchart LR
-    agent["AI agent<br/>(for example MCP Inspector)"] -->|MCP over HTTP| gateway["gateway<br/>port 8000"]
+    agent["AI agent<br/>(sends its key)"] -->|MCP over HTTP| gateway["gateway<br/>port 8000<br/>key, permissions, rate limit"]
     gateway --> notes["notes-server<br/>port 8001"]
     gateway --> sql["sql-server<br/>port 8002"]
+    gateway --> audit[("audit log<br/>SQLite")]
 ```
 
-The agent sees each tool with its server's name in front: `notes_search`, `notes_read`, `sql_list_tables` and `sql_query`.
+The agent sees each tool with its server's name in front: `notes_search`, `notes_read`, `sql_list_tables` and `sql_query`. Which of those it sees depends on its key.
 
 | Part | Language | What it does |
 |---|---|---|
 | [notes-server](servers/notes/notes_server.py) | Python | Searches and reads 20 sample notes. |
 | [sql-server](servers/sql/sql_server.py) | Python | Runs read only `SELECT` queries on a small sample shop database. |
-| [gateway](gateway/gateway_server.py) | Python | One address for all tools. Finds every server's tools and forwards each call to the right server. |
+| [gateway](gateway/gateway_server.py) | Python | One address for all tools. Checks each agent's key, shows and allows only its tools, limits its calls per minute, forwards each call to the right server, and writes an audit row for every call. |
 
-The tool servers to use are listed in [toolgate.yaml](toolgate.yaml).
+The tool servers are listed in [toolgate.yaml](toolgate.yaml). The agents, and what each may do, are in [policy.yaml](policy.yaml). It holds only a hash of each agent's key, never the key itself. It ships with two agents: `reader` (notes tools only, 30 calls a minute) and `analyst` (notes and sql tools, 60 calls a minute).
 
 ## Run it on your computer
 
@@ -36,6 +37,14 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/python servers/sql/seed_db.py
 ```
+
+Make a key for each agent. Run this twice, once for `reader` and once for `analyst`:
+
+```bash
+.venv/bin/python gateway/make_key.py
+```
+
+Each run prints a `key` and a `key_sha256`. Put the `key_sha256` in [policy.yaml](policy.yaml) under that agent. Copy [.env.example](.env.example) to `.env` and put the keys in it. Git ignores `.env`, so the keys never get committed.
 
 Start each part in its own terminal:
 
@@ -51,10 +60,18 @@ Start each part in its own terminal:
 .venv/bin/python gateway/gateway_server.py
 ```
 
-Then connect any MCP client to `http://127.0.0.1:8000/mcp`. For example, with [MCP Inspector](https://github.com/modelcontextprotocol/inspector):
+Then act as an agent. As `reader`, `notes_search` works and `sql_query` is not permitted:
 
 ```bash
-npx -y @modelcontextprotocol/inspector@2.18.0
+set -a; . ./.env; set +a; TOOLGATE_KEY=$TOOLGATE_READER_KEY .venv/bin/python gateway/demo_agent.py
+```
+
+Any MCP client works too, as long as it sends the header `Authorization: Bearer <agent key>` to `http://127.0.0.1:8000/mcp`.
+
+Every call is written to `gateway/audit.db`. To see the latest rows:
+
+```bash
+sqlite3 -header -column gateway/audit.db "SELECT time, agent, tool, outcome, reason, input_bytes FROM audit_log ORDER BY id DESC LIMIT 10"
 ```
 
 ## Run the tests
