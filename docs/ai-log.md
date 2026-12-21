@@ -64,3 +64,23 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
 - Five rules were broken on purpose, one at a time: no permission check, no tool list filter, no rate limit, any key accepted, and allowed calls not audited. Each time some tests failed (between 2 and 7).
 - Live checks against the running gateway: a burst of 50 calls with reader's limit of 30 gave exactly 30 allowed and 20 rate limited. Reader sending its own key with analyst's session id still got "not permitted" for `sql_query`.
 - Done check: with the reader key, `notes_search` worked and `sql_query` got "tool 'sql_query' is not permitted for agent 'reader'". The audit log showed both rows (`allowed` and `blocked / not permitted`). Passed.
+
+## Step 4: a tool server in Java (December 2026)
+
+**What I asked:** Build tickets-server in Java with Spring Boot and Spring AI, with `search` and `get` over about 30 sample tickets, JUnit tests, and put it behind the gateway with `tickets_*` for analyst only. Then do a deep bug hunt before pushing.
+
+**What it got wrong, or what we caught:**
+- In the plan it said the newest Maven was 3.9.16. That was wrong: its search only looked for 3.9 and 4.0 versions. Spring Initializr showed 3.10.2, and the real newest stable version is 3.10.3, which is what we pinned.
+- The PRD says Spring AI 2.1.0. 2.1.1 was out, a bug fix release in the same line, so we used it, after I agreed.
+- Its first version of `search` returned a bare list. Spring AI then made an output schema of type "array", which MCP doesn't allow (it must be an object). Found by reading the real `tools/list` reply. `search` now returns `{"matches": [...]}`.
+- tickets-server in MODERN mode refuses clients that use the older handshake (`Missing required header: Mcp-Method`). Spring's docs say this is by design. MCP Inspector uses the older version by default; we found its "Protocol Era" setting and switched it to Modern for the done check. This also answers why Inspector used 2025-11-25 in Step 2.
+- The bug hunt found that none of the six tools (Python or Java) said they only read, so clients must treat them as possibly destructive. Inspector showed a "destructive" label on the tickets tools. A Python test and a Java test failed first, then passed after the fix.
+- Its first script for the fresh clone test didn't write the new key hashes into `policy.yaml` (a wrong pattern), so every request got "wrong key". `git diff` showed no change, which gave it away. The project was fine; the test script was fixed and rerun.
+- Known quirk we left alone: Spring AI repeats an error's text when it has no deeper cause, so "no ticket with id 'T-9999'" appears twice.
+
+**How we checked:**
+- 18 JUnit tests, all passing (`./mvnw test`): 11 for the ticket store and 7 that start the real server on a free port and call it over HTTP with the MCP Java SDK's client. Python: 159 tests, all passing.
+- Broke one thing on purpose: made search skip the descriptions. Exactly the description test failed.
+- Bug hunt on the running servers: tickets-server listens only on 127.0.0.1 and refuses a request from another website (`403`). 50 calls at once through the gateway all worked. With tickets-server stopped, `tickets_get` got "the tickets server is unavailable right now" and notes still worked.
+- Fresh clone following the README with new keys: both test suites passed and every README command worked.
+- Done check: `./mvnw test` passed. MCP Inspector 2.18.0 connected to tickets-server using 2026-07-28 and called `search` ("certificate" found T-1026) and `get` (T-1026). Through the gateway, analyst's `tickets_search` for "vpn" returned T-1001 and T-1030, and reader got "tool 'tickets_search' is not permitted for agent 'reader'". Passed.
