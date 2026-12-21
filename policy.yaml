@@ -8,5 +8,5 @@ agents:
     calls_per_minute: 30
   - name: analyst
     key_sha256: d5bfc325bfbd284e05507eb92ee017f7fb00edda8b2defa93e47c19269759950
-    tools: ["notes_*", "sql_*"]
+    tools: ["notes_*", "sql_*", "tickets_*"]
     calls_per_minute: 60

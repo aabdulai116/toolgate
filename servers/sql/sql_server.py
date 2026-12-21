@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import TypedDict
 
+import mcp_types
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -25,6 +26,15 @@ ALLOWED_ACTIONS = {
     sqlite3.SQLITE_FUNCTION,
     sqlite3.SQLITE_RECURSIVE,  # WITH RECURSIVE; the time limit stops runaway loops
 }
+
+# Every tool here only reads. Without these hints MCP clients must assume a
+# tool may change or destroy data, and may ask a person before each call.
+READ_ONLY = mcp_types.ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
 
 mcp = MCPServer("sql-server")
 
@@ -54,7 +64,7 @@ def only_reads(action, arg1, arg2, db_name, source):
     return sqlite3.SQLITE_DENY
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def list_tables() -> list[TableInfo]:
     """List the tables in the database and the columns of each one."""
     connection = open_read_only()
@@ -75,7 +85,7 @@ def list_tables() -> list[TableInfo]:
         connection.close()
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def query(sql: str) -> QueryResult:
     """Run one read only SELECT query and return the rows.
 

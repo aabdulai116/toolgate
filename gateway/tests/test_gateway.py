@@ -286,3 +286,16 @@ async def test_calls_that_arrive_together_on_a_fresh_gateway_wait_for_the_tool_l
     assert errors == []
     # They waited for one shared refresh instead of each starting their own.
     assert upstream.list_requests == 1
+
+
+async def test_every_tool_says_it_only_reads(real_upstreams):
+    # Without these hints MCP clients must assume a tool may destroy data or
+    # reach the outside world, and may ask a person before every call.
+    gateway = make_gateway(real_upstreams)
+    tools = await gateway.list_tools()
+    assert len(tools) == 4
+    for tool in tools:
+        assert tool.annotations is not None, tool.name
+        assert tool.annotations.read_only_hint is True, tool.name
+        assert tool.annotations.destructive_hint is False, tool.name
+        assert tool.annotations.open_world_hint is False, tool.name

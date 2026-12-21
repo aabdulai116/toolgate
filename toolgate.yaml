@@ -5,6 +5,10 @@ servers:
     url: http://127.0.0.1:8001/mcp
   - name: sql
     url: http://127.0.0.1:8002/mcp
+  # Written in Java (servers/tickets). The gateway only speaks MCP, so the
+  # language makes no difference to it.
+  - name: tickets
+    url: http://127.0.0.1:8003/mcp
 
 # How long to wait for one server's tool list before leaving it out.
 list_timeout_seconds: 2
