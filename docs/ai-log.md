@@ -45,3 +45,22 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
 - Done check: MCP Inspector 2.18.0, connected to the gateway at `http://127.0.0.1:8000/mcp`, saw `notes_read`, `notes_search`, `sql_list_tables` and `sql_query`, and called each one. Passed.
 
 **Answer to the Step 1 question:** The gateway now logs the MCP version of every request. Inspector 2.18.0 used 2025-11-25; the SDK client used 2026-07-28. The gateway handled both. We didn't check Claude Code, because its login didn't work in this setup.
+
+## Step 3: keys, permissions, rate limits and an audit log (December 2026)
+
+**What I asked:** Add agent keys, tool permissions, a rate limit for each agent and an audit log, with tests for each rule. After the step, do a deep search for anything that stops the code from running or working, and fix it.
+
+**What it got wrong, or what we caught:**
+- One of its new tests failed the first time because the test was wrong, not the gateway. It assumed "the gateway connected to the sql server" meant "a sql call was forwarded", but listing tools connects to every server. The test now records forwarded calls only.
+- It committed two unrelated fixes together by mistake, then split them into separate commits.
+- The bug hunt found three real bugs, each fixed with a test that failed first:
+  - **A Step 2 bug that Step 3 exposed.** When many calls reached a freshly started gateway at once, only the first waited for the tool list. The other 30 of 50 calls got "unknown tool". Found by sending 50 calls at once to the running gateway. They now wait for the first tool list.
+  - If the audit log failed while refusing a request with no key, the refusal turned into a crash instead of a 401.
+  - An audit log file that couldn't be opened made the gateway crash with a long traceback at startup. It now exits with one line.
+- The demo agent script first printed long tracebacks for a wrong key or a stopped gateway, because the MCP client wraps errors in groups. It now prints one clear line for each.
+
+**How we checked:**
+- 158 pytest tests, all passing, 72 more than after Step 2. The new ones cover keys, permissions, rate limits, the audit log, the policy file and the bug hunt fixes. The rule tests go through the gateway's real HTTP app, in both MCP versions.
+- Five rules were broken on purpose, one at a time: no permission check, no tool list filter, no rate limit, any key accepted, and allowed calls not audited. Each time some tests failed (between 2 and 7).
+- Live checks against the running gateway: a burst of 50 calls with reader's limit of 30 gave exactly 30 allowed and 20 rate limited. Reader sending its own key with analyst's session id still got "not permitted" for `sql_query`.
+- Done check: with the reader key, `notes_search` worked and `sql_query` got "tool 'sql_query' is not permitted for agent 'reader'". The audit log showed both rows (`allowed` and `blocked / not permitted`). Passed.

@@ -8,7 +8,7 @@ from mcp import Client
 import notes_server
 import sql_server
 from gateway_config import GatewayConfig, UpstreamServer
-from gateway_server import Gateway, build_server
+from gateway_server import Gateway
 from seed_db import create_sample_db
 
 pytestmark = pytest.mark.anyio
@@ -221,17 +221,6 @@ async def test_endless_pages_are_cut_off():
     assert tools == []
 
 
-async def test_works_end_to_end_through_an_mcp_client(real_upstreams):
-    gateway = make_gateway(real_upstreams)
-    async with Client(build_server(gateway)) as client:
-        listed = await client.list_tools()
-        names = sorted(tool.name for tool in listed.tools)
-        assert names == ["notes_read", "notes_search", "sql_list_tables", "sql_query"]
-        result = await client.call_tool("notes_search", {"query": "failover"})
-    assert not result.is_error
-    assert result.structured_content["result"][0]["name"] == "incident-2026-03-db-failover"
-
-
 async def test_unknown_tool_names_do_not_flood_the_servers():
     upstream = FakeUpstream()
     gateway = make_gateway({"one": lambda: upstream})
@@ -275,3 +264,25 @@ async def test_server_that_comes_back_appears_after_the_refresh_interval(real_up
     gateway.min_refresh_interval_seconds = 0
     after_interval = await gateway.list_tools()
     assert "sql_query" in [tool.name for tool in after_interval]
+
+
+async def test_calls_that_arrive_together_on_a_fresh_gateway_wait_for_the_tool_list():
+    upstream = FakeUpstream(list_delay=0.2)
+    gateway = make_gateway({"one": lambda: upstream})
+    results = []
+
+    async def call_once():
+        result = await gateway.call_tool("one_ping", {})
+        results.append(result)
+
+    async with anyio.create_task_group() as group:
+        for _ in range(20):
+            group.start_soon(call_once)
+
+    errors = []
+    for result in results:
+        if result.is_error:
+            errors.append(result.content[0].text)
+    assert errors == []
+    # They waited for one shared refresh instead of each starting their own.
+    assert upstream.list_requests == 1

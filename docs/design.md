@@ -1,6 +1,6 @@
 # ToolGate design
 
-Status: Step 2 of 12. The two Python tool servers and the gateway core (list, prefix, forward) exist. The gateway does not check keys yet. Sections marked *(planned)* describe parts that are not built yet.
+Status: Step 3 of 12. The two Python tool servers and the gateway exist. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log. Sections marked *(planned)* describe parts that are not built yet.
 
 ## Problem
 
@@ -27,7 +27,7 @@ AI agents do work by calling tools over MCP (Model Context Protocol). When every
 |---|---|---|---|
 | notes-server | Python | built | `search(query)` and `read(name)` over 20 sample notes. Port 8001. |
 | sql-server | Python | built | `list_tables()` and `query(sql)`, read only, over a SQLite sample database. Port 8002. |
-| gateway | Python | core built (Step 2) | The single address agents use. Lists and forwards tools today; keys, filtering, rate limits and audit come in later steps. Port 8000. |
+| gateway | Python | built (Steps 2–3) | The single address agents use. Checks keys, filters tools, rate limits, audits, and forwards calls. Port 8000. |
 | tickets-server | Java | *(planned, Step 4)* | A third tool server, to show the gateway works with any language. |
 | admin-api | Java | *(planned, Step 6)* | Manages agents, keys and rules in Postgres. |
 | audit-service | Java | *(planned, Step 12)* | Saves audit events from a Redis queue to Postgres. |
@@ -43,6 +43,25 @@ All servers speak MCP version 2026-07-28 over Streamable HTTP at the path `/mcp`
 - **Forwarding.** A call goes to the right server with its original tool name, with a 10 second limit, and the result comes back unchanged. Errors from the tool itself pass through. A timeout, a refusal or a server that is down each become a clear error result for the agent, never a crash.
 - **MCP versions.** Agents can use either the older handshake versions or 2026-07-28. Logged during the Step 2 check: the SDK's own client used 2026-07-28, and MCP Inspector 2.18.0 used 2025-11-25. The gateway handled both. Toward the tool servers the gateway always uses 2026-07-28.
 - **Known cost.** The gateway opens a fresh upstream client for every forwarded call, which costs 2 HTTP requests to the tool server per call. It keeps the code simple and stateless. Measure it in Step 11 against the 20 ms target before deciding whether to reuse connections.
+
+## The rules (Step 3)
+
+The rules live in `policy.yaml`. For each agent: a SHA-256 hash of its key, the tools it may use (patterns like `notes_*`), and its calls per minute. A request goes through four checks, in this order:
+
+1. **Key.** A small piece of code in front of the MCP server reads `Authorization: Bearer <key>` on every HTTP request. It hashes the key and compares the hash to each agent's with a comparison that takes the same time whether or not the first characters match. No key or a wrong key gets `401` before MCP ever sees the request. The MCP SDK has its own bearer token support, but it is built for OAuth and needs an OAuth server address (`issuer_url`). OAuth is a stretch goal in the PRD, so we check keys ourselves.
+2. **Rate limit.** Each agent has a token bucket in the gateway's memory: it holds up to `calls_per_minute` tokens and refills at that rate. Every tool call takes a token, **including calls that end up blocked**, so an agent can't guess hidden tool names without limit. An empty bucket gets "rate limit reached ... slow down".
+3. **Permission.** The tool list an agent gets shows only the tools it may use. Every call is checked again before it's forwarded, so guessing a hidden tool's name doesn't help. A hidden tool and a made-up name get the same "not permitted" answer, so the reply doesn't reveal which hidden tools exist.
+4. **Forward**, as in Step 2.
+
+**Audit log.** One SQLite row per tool call and per refused request: time, agent, method, tool, outcome (`allowed`, `blocked` or `error`), reason, duration, and the size of the inputs in bytes. The inputs themselves are never stored, because they can hold private data. Error reasons from tool servers are cut to 200 characters, because they can echo parts of the inputs. `tools/list` requests are not audited, because they don't call any tool.
+
+**Why plain SHA-256 for keys:** slow password hashes such as bcrypt exist to stop guessing of short passwords that people choose. Our keys are 256-bit random strings from `make_key.py`, which can't be guessed, so a fast hash is enough and keeps each request fast.
+
+**Known gaps (accepted for now):**
+- Requests with a wrong key aren't rate limited, because there's no agent to count them against. Each one also writes an audit row, so a flood of bad requests can grow the audit log. Guessing a key is not practical, but the flood is. Revisit with Kubernetes ingress limits (Step 8).
+- The rate limit lives in one gateway's memory. It resets on restart, and two gateway copies each keep their own count. The PRD fixes this in Step 11.
+- If writing an audit row fails, the gateway logs the error and still returns the call's result. The call has already happened by then, so failing it would not undo it. A broken audit log at startup stops the gateway with a clear error.
+- The audit log grows without limit. Step 12 moves it to Postgres through a queue.
 
 ## How the tool servers protect themselves
 
@@ -69,3 +88,6 @@ The gateway will check who may call what, but each tool server still refuses uns
 - **Step 2:** The gateway uses the low-level MCP `Server` instead of `MCPServer`, because its tool list changes at run time and comes from other servers rather than from Python functions.
 - **Step 2:** Tool names use `_` between server and tool (`notes_search`), so server names can't contain `_`.
 - **Step 2:** Tool lists are refreshed at most every 5 seconds (see above).
+- **Step 3:** Keys are checked in our own small layer in front of the MCP app, not with the SDK's OAuth-based bearer support.
+- **Step 3:** Blocked calls use up rate limit tokens.
+- **Step 3:** Requests that arrive while a tool refresh is running wait for it instead of skipping it (bug found in the Step 3 bug hunt).
