@@ -19,7 +19,7 @@ def valid_data():
 def test_repo_config_file_loads():
     config = load_config(REPO_ROOT / "toolgate.yaml")
     names = [server.name for server in config.servers]
-    assert names == ["notes", "sql"]
+    assert names == ["notes", "sql", "tickets"]
     assert config.list_timeout_seconds == 2
     assert config.call_timeout_seconds == 10
 
