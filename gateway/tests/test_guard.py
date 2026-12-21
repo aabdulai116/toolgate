@@ -361,3 +361,21 @@ async def test_guard_refuses_a_call_with_no_agent(setup, tmp_path):
     assert result.is_error
     assert setup.rows()[-1]["reason"] == "missing key"
     assert await guard.list_tools(None) == []
+
+
+class BrokenAuditLog:
+    async def write(self, entry):
+        raise OSError("disk full")
+
+    def rows(self):
+        return []
+
+
+async def test_refused_request_still_gets_401_when_the_audit_log_fails(setup):
+    from auth import AgentKeyMiddleware
+
+    middleware = AgentKeyMiddleware(setup.app.app, setup.app.policy, BrokenAuditLog())
+    transport = httpx2.ASGITransport(app=middleware)
+    async with httpx2.AsyncClient(transport=transport, base_url=BASE_URL) as http:
+        response = await http.post(MCP_URL, json=tools_call_body("notes_search", {"query": "x"}))
+    assert response.status_code == 401

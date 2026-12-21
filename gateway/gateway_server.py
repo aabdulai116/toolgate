@@ -8,6 +8,7 @@ an MCP client to the tool servers at the same time.
 
 import logging
 import os
+import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
@@ -358,8 +359,12 @@ def main() -> None:
         policy = load_policy(policy_path)
     except PolicyError as error:
         raise SystemExit(f"policy error: {error}") from None
+    try:
+        audit_log = AuditLog(audit_path)
+    except (OSError, sqlite3.Error) as error:
+        raise SystemExit(f"audit log error: cannot open {audit_path}: {error}") from None
     gateway = Gateway(config)
-    guard = Guard(gateway, AuditLog(audit_path))
+    guard = Guard(gateway, audit_log)
     host = "127.0.0.1"
     port = int(os.environ.get("PORT", "8000"))
     logger.info("loaded %d agents from %s; audit log at %s", len(policy.agents), policy_path, audit_path)

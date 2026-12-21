@@ -6,11 +6,14 @@ where the MCP handlers read it back.
 """
 
 import json
+import logging
 import time
 from typing import Any
 
 from audit_log import BLOCKED, AuditEntry, AuditLog
 from policy import AgentPolicy, Policy
+
+logger = logging.getLogger("toolgate.gateway")
 
 # The key under which the agent is stored in the request's state.
 AGENT_STATE_KEY = "toolgate_agent"
@@ -132,17 +135,21 @@ class AgentKeyMiddleware:
         method = description[0]
         tool = description[1]
         size = description[2]
-        await self.audit_log.write(
-            AuditEntry(
-                agent=None,
-                method=method,
-                tool=tool,
-                outcome=BLOCKED,
-                reason=reason,
-                duration_ms=(time.perf_counter() - started) * 1000,
-                input_bytes=size,
-            )
+        entry = AuditEntry(
+            agent=None,
+            method=method,
+            tool=tool,
+            outcome=BLOCKED,
+            reason=reason,
+            duration_ms=(time.perf_counter() - started) * 1000,
+            input_bytes=size,
         )
+        try:
+            await self.audit_log.write(entry)
+        except Exception:
+            # The request is refused either way; a broken audit log must not
+            # turn the refusal into a crash.
+            logger.exception("could not write audit row: %r", entry)
         message = json.dumps({"error": f"{reason}: send 'Authorization: Bearer <agent key>'"}).encode("utf-8")
         await send(
             {
