@@ -93,17 +93,30 @@ class Gateway:
         # so one caller could flood all the tool servers through the gateway.
         self.min_refresh_interval_seconds = MIN_REFRESH_INTERVAL_SECONDS
         self.last_refresh_started: float | None = None
+        # Set while a refresh is running; requests that need the tool list wait on it.
+        self.refresh_done: anyio.Event | None = None
 
     async def refresh_if_stale(self) -> None:
+        # If a refresh is already running, wait for it instead of starting
+        # another. Returning early here instead would let calls that arrive
+        # together on a fresh gateway see an empty tool list and get
+        # "unknown tool" (found in the Step 3 bug hunt).
+        if self.refresh_done is not None:
+            await self.refresh_done.wait()
+            return
         now = time.monotonic()
         if self.last_refresh_started is not None:
             age = now - self.last_refresh_started
             if age < self.min_refresh_interval_seconds:
                 return
-        # Set before the refresh, so requests that arrive while it runs don't
-        # start refreshes of their own.
         self.last_refresh_started = now
-        await self.refresh_tools()
+        self.refresh_done = anyio.Event()
+        try:
+            await self.refresh_tools()
+        finally:
+            # finally, so waiting requests are released even if the refresh fails.
+            self.refresh_done.set()
+            self.refresh_done = None
 
     def connect_http(self, server: UpstreamServer) -> AbstractAsyncContextManager[Any]:
         return Client(

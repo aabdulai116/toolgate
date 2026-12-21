@@ -264,3 +264,25 @@ async def test_server_that_comes_back_appears_after_the_refresh_interval(real_up
     gateway.min_refresh_interval_seconds = 0
     after_interval = await gateway.list_tools()
     assert "sql_query" in [tool.name for tool in after_interval]
+
+
+async def test_calls_that_arrive_together_on_a_fresh_gateway_wait_for_the_tool_list():
+    upstream = FakeUpstream(list_delay=0.2)
+    gateway = make_gateway({"one": lambda: upstream})
+    results = []
+
+    async def call_once():
+        result = await gateway.call_tool("one_ping", {})
+        results.append(result)
+
+    async with anyio.create_task_group() as group:
+        for _ in range(20):
+            group.start_soon(call_once)
+
+    errors = []
+    for result in results:
+        if result.is_error:
+            errors.append(result.content[0].text)
+    assert errors == []
+    # They waited for one shared refresh instead of each starting their own.
+    assert upstream.list_requests == 1
