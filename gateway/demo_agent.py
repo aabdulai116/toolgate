@@ -1,10 +1,16 @@
-"""Act as one agent against a running gateway: list its tools, then try a
-notes tool and a sql tool. Used for the Step 3 done check.
+"""Act as one agent against a running gateway.
 
-Usage: TOOLGATE_KEY=<agent key> .venv/bin/python gateway/demo_agent.py
+With no arguments it lists the agent's tools, then tries a notes tool and a
+sql tool (the Step 3 done check). With a tool name, and optionally its inputs
+as JSON, it calls just that tool.
+
+Usage:
+  TOOLGATE_KEY=<agent key> .venv/bin/python gateway/demo_agent.py
+  TOOLGATE_KEY=<agent key> .venv/bin/python gateway/demo_agent.py tickets_search '{"query": "vpn"}'
 """
 
 import asyncio
+import json
 import os
 import sys
 
@@ -23,10 +29,22 @@ def first_text(result) -> str:
     return ""
 
 
-async def run(key: str) -> None:
+def show(tool_name: str, result) -> None:
+    status = "ok"
+    if result.is_error:
+        status = "error"
+    print(f"{tool_name}: {status} - {first_text(result)[:300]}")
+
+
+async def run(key: str, tool_name: str | None, arguments: dict) -> None:
     headers = {"Authorization": f"Bearer {key}"}
     async with httpx2.AsyncClient(headers=headers) as http:
         async with Client(streamable_http_client(GATEWAY_URL, http_client=http)) as client:
+            if tool_name is not None:
+                result = await client.call_tool(tool_name, arguments)
+                show(tool_name, result)
+                return
+
             listed = await client.list_tools()
             names = []
             for tool in listed.tools:
@@ -54,8 +72,19 @@ def main() -> None:
     key = os.environ.get("TOOLGATE_KEY")
     if not key:
         raise SystemExit("set TOOLGATE_KEY to an agent key first (see README)")
+    tool_name = None
+    arguments = {}
+    if len(sys.argv) >= 2:
+        tool_name = sys.argv[1]
+    if len(sys.argv) >= 3:
+        try:
+            arguments = json.loads(sys.argv[2])
+        except ValueError as error:
+            raise SystemExit(f"the tool inputs must be JSON, for example '{{\"query\": \"vpn\"}}': {error}") from None
+        if not isinstance(arguments, dict):
+            raise SystemExit("the tool inputs must be a JSON object, for example '{\"query\": \"vpn\"}'")
     try:
-        asyncio.run(run(key))
+        asyncio.run(run(key, tool_name, arguments))
     except Exception as error:
         for leaf in leaf_errors(error):
             if isinstance(leaf, httpx2.ConnectError):
