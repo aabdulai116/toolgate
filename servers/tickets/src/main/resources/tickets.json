@@ -1,0 +1,272 @@
+[
+  {
+    "id": "T-1001",
+    "title": "VPN drops every few minutes",
+    "status": "open",
+    "priority": "high",
+    "requester": "Priya Shah",
+    "createdOn": "2026-10-01",
+    "description": "My VPN connection drops every 5 to 10 minutes when I work from home. Reconnecting works but I lose my SSH sessions."
+  },
+  {
+    "id": "T-1002",
+    "title": "Laptop will not charge",
+    "status": "open",
+    "priority": "medium",
+    "requester": "Marcus Lee",
+    "createdOn": "2026-11-08",
+    "description": "The laptop shows 'plugged in, not charging' with the office charger. A different charger works."
+  },
+  {
+    "id": "T-1003",
+    "title": "Password reset link expired",
+    "status": "closed",
+    "priority": "low",
+    "requester": "Dana Ortiz",
+    "createdOn": "2026-12-15",
+    "description": "The password reset email link said it expired even though I clicked it right away. A second link worked."
+  },
+  {
+    "id": "T-1004",
+    "title": "Cannot print to the 3rd floor printer",
+    "status": "open",
+    "priority": "low",
+    "requester": "Tom Becker",
+    "createdOn": "2026-10-22",
+    "description": "Jobs sent to the 3rd floor printer sit in the queue forever. Other printers work fine."
+  },
+  {
+    "id": "T-1005",
+    "title": "Request access to the sales dashboard",
+    "status": "in_progress",
+    "priority": "medium",
+    "requester": "Aisha Bello",
+    "createdOn": "2026-11-01",
+    "description": "I joined the sales team and need read access to the sales dashboard in Grafana."
+  },
+  {
+    "id": "T-1006",
+    "title": "Email stuck in outbox",
+    "status": "closed",
+    "priority": "medium",
+    "requester": "Ken Watanabe",
+    "createdOn": "2026-12-08",
+    "description": "Messages with large attachments stay in my outbox. Smaller ones send normally."
+  },
+  {
+    "id": "T-1007",
+    "title": "Database backup job failed",
+    "status": "in_progress",
+    "priority": "high",
+    "requester": "Ops bot",
+    "createdOn": "2026-10-15",
+    "description": "The nightly backup job for the orders database failed with 'disk quota exceeded'."
+  },
+  {
+    "id": "T-1008",
+    "title": "Slow Wi-Fi in meeting room B",
+    "status": "open",
+    "priority": "medium",
+    "requester": "Laura Kim",
+    "createdOn": "2026-11-22",
+    "description": "Video calls in meeting room B freeze. Speed tests show under 2 Mbps there."
+  },
+  {
+    "id": "T-1009",
+    "title": "New hire laptop setup",
+    "status": "in_progress",
+    "priority": "medium",
+    "requester": "HR team",
+    "createdOn": "2026-12-01",
+    "description": "Please set up a laptop for a new engineer starting Monday, with the standard developer image."
+  },
+  {
+    "id": "T-1010",
+    "title": "Two factor codes not arriving",
+    "status": "open",
+    "priority": "high",
+    "requester": "Omar Haddad",
+    "createdOn": "2026-10-08",
+    "description": "SMS codes for two factor login take over 10 minutes or never arrive."
+  },
+  {
+    "id": "T-1011",
+    "title": "Monitor flickers",
+    "status": "closed",
+    "priority": "low",
+    "requester": "Grace Liu",
+    "createdOn": "2026-11-15",
+    "description": "My external monitor flickers when connected through the dock. Replaced the cable and it stopped."
+  },
+  {
+    "id": "T-1012",
+    "title": "Shared drive is read only",
+    "status": "open",
+    "priority": "medium",
+    "requester": "Ben Carter",
+    "createdOn": "2026-12-22",
+    "description": "I can open files on the finance shared drive but cannot save changes. I had write access last week."
+  },
+  {
+    "id": "T-1013",
+    "title": "Calendar invites show wrong time zone",
+    "status": "closed",
+    "priority": "low",
+    "requester": "Sofia Rossi",
+    "createdOn": "2026-10-01",
+    "description": "Invites from the London office show one hour off after the clock change."
+  },
+  {
+    "id": "T-1014",
+    "title": "Deploy pipeline stuck on approval",
+    "status": "in_progress",
+    "priority": "high",
+    "requester": "Raj Patel",
+    "createdOn": "2026-11-08",
+    "description": "The deploy pipeline has waited on manual approval for 2 hours. The approver says they approved it."
+  },
+  {
+    "id": "T-1015",
+    "title": "Request a second monitor",
+    "status": "open",
+    "priority": "low",
+    "requester": "Emma Novak",
+    "createdOn": "2026-12-15",
+    "description": "Requesting a second 27 inch monitor for my desk."
+  },
+  {
+    "id": "T-1016",
+    "title": "Phishing email reported",
+    "status": "closed",
+    "priority": "high",
+    "requester": "Security team",
+    "createdOn": "2026-10-22",
+    "description": "Several people received an email pretending to be from payroll asking them to log in. Blocked the sender and reset one password."
+  },
+  {
+    "id": "T-1017",
+    "title": "Disk almost full on build server",
+    "status": "in_progress",
+    "priority": "high",
+    "requester": "Ops bot",
+    "createdOn": "2026-11-01",
+    "description": "build-02 is at 94 percent disk usage. Old build artifacts are not being cleaned up."
+  },
+  {
+    "id": "T-1018",
+    "title": "Keyboard keys sticking",
+    "status": "closed",
+    "priority": "low",
+    "requester": "Noah Fischer",
+    "createdOn": "2026-12-08",
+    "description": "Several keys on my laptop keyboard stick. Sent for repair under warranty."
+  },
+  {
+    "id": "T-1019",
+    "title": "Cannot join video calls from browser",
+    "status": "open",
+    "priority": "medium",
+    "requester": "Mia Johansson",
+    "createdOn": "2026-10-15",
+    "description": "Video calls work in the desktop app but the browser version cannot find my camera."
+  },
+  {
+    "id": "T-1020",
+    "title": "SSO login loop",
+    "status": "in_progress",
+    "priority": "high",
+    "requester": "Carlos Mendes",
+    "createdOn": "2026-11-22",
+    "description": "Logging in to the wiki sends me back to the login page again and again. Clearing cookies did not help."
+  },
+  {
+    "id": "T-1021",
+    "title": "Software license request",
+    "status": "open",
+    "priority": "low",
+    "requester": "Hannah Weber",
+    "createdOn": "2026-12-01",
+    "description": "Requesting a license for the diagram tool for the design review next week."
+  },
+  {
+    "id": "T-1022",
+    "title": "API rate limit errors from partner",
+    "status": "open",
+    "priority": "high",
+    "requester": "Integration team",
+    "createdOn": "2026-10-08",
+    "description": "The partner API returns 429 Too Many Requests during the morning sync job."
+  },
+  {
+    "id": "T-1023",
+    "title": "Lost badge",
+    "status": "closed",
+    "priority": "medium",
+    "requester": "Leo Martin",
+    "createdOn": "2026-11-15",
+    "description": "I lost my office badge. Please disable it and issue a new one."
+  },
+  {
+    "id": "T-1024",
+    "title": "Kubernetes pod keeps restarting",
+    "status": "in_progress",
+    "priority": "high",
+    "requester": "Platform team",
+    "createdOn": "2026-12-22",
+    "description": "The search service pod restarts every few minutes with OOMKilled in the events."
+  },
+  {
+    "id": "T-1025",
+    "title": "Mobile email setup",
+    "status": "closed",
+    "priority": "low",
+    "requester": "Zara Khan",
+    "createdOn": "2026-10-01",
+    "description": "Need help setting up work email on a new phone. Done over a call."
+  },
+  {
+    "id": "T-1026",
+    "title": "Certificate expiring on internal site",
+    "status": "open",
+    "priority": "high",
+    "requester": "Ops bot",
+    "createdOn": "2026-11-08",
+    "description": "The TLS certificate for the internal status page expires in 6 days."
+  },
+  {
+    "id": "T-1027",
+    "title": "Headset microphone too quiet",
+    "status": "closed",
+    "priority": "low",
+    "requester": "Ivan Petrov",
+    "createdOn": "2026-12-15",
+    "description": "Others say my headset microphone is very quiet. Raised the input level in settings."
+  },
+  {
+    "id": "T-1028",
+    "title": "Access removal for leaver",
+    "status": "in_progress",
+    "priority": "medium",
+    "requester": "HR team",
+    "createdOn": "2026-10-22",
+    "description": "Please remove all system access for an employee leaving on Friday."
+  },
+  {
+    "id": "T-1029",
+    "title": "Search results missing recent documents",
+    "status": "open",
+    "priority": "medium",
+    "requester": "Julia Costa",
+    "createdOn": "2026-11-01",
+    "description": "Documents I uploaded yesterday do not show up when I search the wiki."
+  },
+  {
+    "id": "T-1030",
+    "title": "Request VPN access for contractor",
+    "status": "open",
+    "priority": "medium",
+    "requester": "Raj Patel",
+    "createdOn": "2026-12-08",
+    "description": "A contractor starting next week needs VPN access limited to the staging network."
+  }
+]
