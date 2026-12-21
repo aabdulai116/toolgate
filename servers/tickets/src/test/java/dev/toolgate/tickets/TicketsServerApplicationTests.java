@@ -51,6 +51,18 @@ class TicketsServerApplicationTests {
     }
 
     @Test
+    void everyToolSaysItOnlyReads() {
+        // Without these hints MCP clients must assume a tool may destroy data
+        // or reach the outside world, and may ask a person before every call.
+        for (Tool tool : client.listTools().list().tools()) {
+            assertTrue(tool.annotations() != null, tool.name());
+            assertEquals(Boolean.TRUE, tool.annotations().readOnlyHint(), tool.name());
+            assertEquals(Boolean.FALSE, tool.annotations().destructiveHint(), tool.name());
+            assertEquals(Boolean.FALSE, tool.annotations().openWorldHint(), tool.name());
+        }
+    }
+
+    @Test
     void searchOverMcp() {
         CallToolResult result = client.tool("search").arguments(Map.of("query", "printer")).call();
         assertFalse(Boolean.TRUE.equals(result.isError()));

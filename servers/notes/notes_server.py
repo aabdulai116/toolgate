@@ -4,12 +4,22 @@ import os
 from pathlib import Path
 from typing import TypedDict
 
+import mcp_types
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 NOTES_DIR = Path(__file__).parent / "notes"
 MAX_QUERY_LENGTH = 200
 MAX_SNIPPET_LENGTH = 120
+
+# Every tool here only reads. Without these hints MCP clients must assume a
+# tool may change or destroy data, and may ask a person before each call.
+READ_ONLY = mcp_types.ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
 
 mcp = MCPServer("notes-server")
 
@@ -41,7 +51,7 @@ def first_matching_line(text: str, query: str) -> str:
     return ""
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def search(query: str) -> list[NoteMatch]:
     """Search the notes for a word or phrase (case insensitive).
 
@@ -65,7 +75,7 @@ def search(query: str) -> list[NoteMatch]:
     return matches
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 def read(name: str) -> str:
     """Return the full text of one note, by the name that search returns."""
     if name not in NOTES:
