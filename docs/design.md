@@ -1,6 +1,6 @@
 # ToolGate design
 
-Status: Step 3 of 12. The two Python tool servers and the gateway exist. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log. Sections marked *(planned)* describe parts that are not built yet.
+Status: Step 4 of 12. Two Python tool servers, one Java tool server and the gateway exist. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log. Sections marked *(planned)* describe parts that are not built yet.
 
 ## Problem
 
@@ -28,7 +28,7 @@ AI agents do work by calling tools over MCP (Model Context Protocol). When every
 | notes-server | Python | built | `search(query)` and `read(name)` over 20 sample notes. Port 8001. |
 | sql-server | Python | built | `list_tables()` and `query(sql)`, read only, over a SQLite sample database. Port 8002. |
 | gateway | Python | built (Steps 2–3) | The single address agents use. Checks keys, filters tools, rate limits, audits, and forwards calls. Port 8000. |
-| tickets-server | Java | *(planned, Step 4)* | A third tool server, to show the gateway works with any language. |
+| tickets-server | Java | built (Step 4) | `search(query)` and `get(id)` over 30 sample help desk tickets. Spring Boot with Spring AI. Port 8003. |
 | admin-api | Java | *(planned, Step 6)* | Manages agents, keys and rules in Postgres. |
 | audit-service | Java | *(planned, Step 12)* | Saves audit events from a Redis queue to Postgres. |
 
@@ -41,7 +41,7 @@ All servers speak MCP version 2026-07-28 over Streamable HTTP at the path `/mcp`
 - **Listing.** The gateway asks all servers for their tools at the same time, with a 2 second limit for each. A slow or down server doesn't hold up the others. Its last known tools stay in the list, so a call to one gets "the sql server is unavailable right now" rather than "unknown tool".
 - **Refreshing.** The gateway asks the servers again at most every 5 seconds. Without that limit, each `tools/list` or call to a made-up tool name made the gateway ask every server again, so one caller could flood all the tool servers. Found in the Step 2 bug hunt. The cost: a new tool on a server can take up to 5 seconds to show up.
 - **Forwarding.** A call goes to the right server with its original tool name, with a 10 second limit, and the result comes back unchanged. Errors from the tool itself pass through. A timeout, a refusal or a server that is down each become a clear error result for the agent, never a crash.
-- **MCP versions.** Agents can use either the older handshake versions or 2026-07-28. Logged during the Step 2 check: the SDK's own client used 2026-07-28, and MCP Inspector 2.18.0 used 2025-11-25. The gateway handled both. Toward the tool servers the gateway always uses 2026-07-28.
+- **MCP versions.** Agents can use either the older handshake versions or 2026-07-28. Logged during the Step 2 check: the SDK's own client used 2026-07-28, and MCP Inspector 2.18.0 used 2025-11-25. The gateway handled both. (Found in Step 4: Inspector has a per-server "Protocol Era" setting that defaults to Legacy; set it to Modern to use 2026-07-28.) Toward the tool servers the gateway always uses 2026-07-28.
 - **Known cost.** The gateway opens a fresh upstream client for every forwarded call, which costs 2 HTTP requests to the tool server per call. It keeps the code simple and stateless. Measure it in Step 11 against the 20 ms target before deciding whether to reuse connections.
 
 ## The rules (Step 3)
@@ -63,6 +63,17 @@ The rules live in `policy.yaml`. For each agent: a SHA-256 hash of its key, the 
 - If writing an audit row fails, the gateway logs the error and still returns the call's result. The call has already happened by then, so failing it would not undo it. A broken audit log at startup stops the gateway with a clear error.
 - The audit log grows without limit. Step 12 moves it to Postgres through a queue.
 
+## tickets-server, the Java tool server (Step 4)
+
+**Why a tool server can be in any language:** the gateway and a tool server only exchange MCP messages (JSON over HTTP), so the gateway never sees what language the server is written in. Adding tickets-server took two lines in `toolgate.yaml` and no change to the gateway's code.
+
+- **Stack.** Java 25 (Temurin), Spring Boot 4.2.1, Spring AI 2.1.1, MCP Java SDK 2.2.1, built with the Maven Wrapper (`./mvnw`), which downloads a pinned Maven 3.10.3 and checks its SHA-256. The PRD says Spring AI 2.1.0; 2.1.1 is a bug fix release in the same line.
+- **Tools.** Each tool is a method marked `@McpTool`, with its input marked `@McpToolParam`. Spring AI builds the tool's input schema from the method. The tickets live in `tickets.json` and are loaded once at startup into Java records.
+- **Modern only.** `spring.ai.mcp.server.protocol=MODERN` means tickets-server speaks only 2026-07-28. A client using the older handshake versions gets `Missing required header: Mcp-Method`. This doesn't matter behind the gateway, which always speaks 2026-07-28 upstream. Agents that use an older version still work, because they talk to the gateway, not to tickets-server.
+- **Structured output.** `generateOutputSchema = true` makes each tool also return its result as JSON with a schema, like the Python servers do. MCP needs that result to be an object, so `search` returns `{"matches": [...]}` instead of a bare list.
+- **Read only hints.** All six tools (notes, sql and tickets) declare that they only read and don't reach outside services. Without these hints an MCP client must assume a tool might delete data. Found when Inspector labeled the tickets tools "destructive".
+- **Errors.** A bad input, such as an unknown id, throws an exception, which Spring AI turns into an error result for the caller. Known quirk: Spring AI adds the message of the exception's root cause to its own message, so when there is no deeper cause the text appears twice, for example "no ticket with id 'T-9999'" on two lines. It's harmless, so we left it.
+
 ## How the tool servers protect themselves
 
 The gateway will check who may call what, but each tool server still refuses unsafe input on its own. That way a bug in the gateway, or a caller that reaches a server directly, can't do much damage.
@@ -74,6 +85,7 @@ The gateway will check who may call what, but each tool server still refuses uns
   3. At most 100 rows come back, and a query is stopped after 2 seconds.
 
   Known gap: a query that is allowed but builds one huge value (for example `randomblob(1000000000)`) can use a lot of memory before the time limit stops it. That is acceptable while the server only listens on localhost with fake data. Revisit when it moves to Postgres in Step 5.
+- **tickets-server** has no write tools and keeps its tickets in memory. A search query may be at most 200 characters and an id at most 20, so one call can't make it do a huge amount of work. Like the Python servers it listens only on 127.0.0.1, and we checked that it refuses requests that come from a web page on another site (`403`).
 
 ## Tradeoffs
 
@@ -91,3 +103,6 @@ The gateway will check who may call what, but each tool server still refuses uns
 - **Step 3:** Keys are checked in our own small layer in front of the MCP app, not with the SDK's OAuth-based bearer support.
 - **Step 3:** Blocked calls use up rate limit tokens.
 - **Step 3:** Requests that arrive while a tool refresh is running wait for it instead of skipping it (bug found in the Step 3 bug hunt).
+- **Step 4:** tickets-server uses Spring AI's MCP starter, not the plain MCP Java SDK. It's the path the PRD names, and the annotations keep each tool to one method.
+- **Step 4:** Maven runs through the Maven Wrapper (`./mvnw`) so everyone gets the same pinned Maven without installing it. The PRD's done check says `mvn test`; `./mvnw test` is the same thing with the pinned version.
+- **Step 4:** Every tool declares itself read only (bug found in the Step 4 bug hunt).
