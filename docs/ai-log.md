@@ -84,3 +84,28 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
 - Bug hunt on the running servers: tickets-server listens only on 127.0.0.1 and refuses a request from another website (`403`). 50 calls at once through the gateway all worked. With tickets-server stopped, `tickets_get` got "the tickets server is unavailable right now" and notes still worked.
 - Fresh clone following the README with new keys: both test suites passed and every README command worked.
 - Done check: `./mvnw test` passed. MCP Inspector 2.18.0 connected to tickets-server using 2026-07-28 and called `search` ("certificate" found T-1026) and `get` (T-1026). Through the gateway, analyst's `tickets_search` for "vpn" returned T-1001 and T-1030, and reader got "tool 'tickets_search' is not permitted for agent 'reader'". Passed.
+
+## Step 5: Docker, Docker Compose and Postgres (December 2026)
+
+**What I asked:** Put each service in its own small Docker image running as a non-root user, run everything with Docker Compose plus Postgres and Redis, move the audit log and the sample shop data to Postgres with a read only user for sql-server, pass every setting through environment variables, and add health checks. Then do the deep bug hunt.
+
+**What it got wrong, or what we caught:**
+- It assumed the Maven Wrapper would work inside the JDK image. It didn't: the image has no `unzip`, so the wrapper downloads the `.tar.gz` but checks it against the `.zip` checksum, and always fails with "your Maven distribution might be compromised". It found the cause by tracing the wrapper script. Its first fix (pinning the `.tar.gz` in the wrapper settings) was wrong too, because the wrapper only accepts `.zip` addresses. The Dockerfile now downloads Maven itself with Docker's checksum check.
+- In Step 4 it wrote that tickets-server checks the `Host` header. Testing in Step 5 showed it doesn't; that `400` came from an incomplete test request. tickets-server's real protection against web pages is its `Origin` check. The design doc is corrected.
+- One of its new tests (Host check) failed at first because the hand-written MCP request was incomplete, not because the code was wrong.
+- It wrote one messy test with guess-work branches, then rewrote it cleanly before committing.
+- It ran an interactive git command by mistake while undoing a test change. It checked that nothing had been reverted before going on.
+- Disk space: the Mac had too little free space for Docker. It stopped before installing and asked me to free space, but the build still brought free space down to about 1.4 GB.
+- The bug hunt found real problems, each with a test that failed first:
+  - **Audit rows lost after a Postgres restart.** The gateway's connection pool kept handing out dead connections. Found by restarting the Postgres container while calling tools: two calls left no audit row. The pool now tests each connection before use.
+  - **The SQL time limit could be turned off.** Sending `SET statement_timeout = 0; SELECT pg_sleep(5)` in one call ran for the full 5 seconds. sql-server now allows one statement per call.
+  - **A NUL character in a tool name stopped the audit write**, because Postgres text can't hold it, so that call left no row.
+  - **The Python MCP SDK turns off its Host check when a server listens on `0.0.0.0`**, as containers must. We now always pass the check's settings, with the Compose service name allowed.
+
+**How we checked:**
+- 179 Python tests and 20 Java tests, all passing. The Python tests now run against a real Postgres built from the same SQL files as the containers.
+- Tried each write and escape on the `sql_reader` role directly in psql (insert, temp table, create table, reading server files, running programs, other databases): all refused.
+- Broke rules on purpose: turning off the one-statement rule failed exactly the two tests for it; turning off the NUL fix failed exactly its test.
+- Containers: all run as user 10001 with read only files; the tool servers, Redis and Postgres (except on 127.0.0.1) aren't reachable from outside; no `.env`, tests or passwords in any image. Stopping the sql container gave "the sql server is unavailable right now" while tickets kept working.
+- Done check: `docker compose up --build --wait` started all six containers, all healthy. The Step 3 done check passed through the containers: reader's `notes_search` worked, `sql_query` got "not permitted", a request with no key got 401, and the audit rows were in Postgres. `docker images` showed the four images. Passed.
+- Not done yet: the fresh clone run, because it needs more free disk space.
