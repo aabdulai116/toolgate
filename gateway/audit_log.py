@@ -73,6 +73,11 @@ class AuditLog:
             max_size=MAX_CONNECTIONS,
             timeout=WRITE_TIMEOUT_SECONDS,
             kwargs={"connect_timeout": CONNECT_TIMEOUT_SECONDS, "autocommit": True},
+            # Test each connection before handing it out. Without this, after
+            # Postgres restarts the pool hands out dead connections and audit
+            # rows are lost (found in the Step 5 bug hunt). It costs one tiny
+            # round trip per write.
+            check=AsyncConnectionPool.check_connection,
             open=False,
         )
         self.is_open = False
