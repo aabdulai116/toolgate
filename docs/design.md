@@ -1,6 +1,6 @@
 # ToolGate design
 
-Status: Step 4 of 12. Two Python tool servers, one Java tool server and the gateway exist. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log. Sections marked *(planned)* describe parts that are not built yet.
+Status: Step 5 of 12. Two Python tool servers, one Java tool server and the gateway exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log to Postgres. Sections marked *(planned)* describe parts that are not built yet.
 
 ## Problem
 
@@ -26,9 +26,11 @@ AI agents do work by calling tools over MCP (Model Context Protocol). When every
 | Part | Language | Status | Job |
 |---|---|---|---|
 | notes-server | Python | built | `search(query)` and `read(name)` over 20 sample notes. Port 8001. |
-| sql-server | Python | built | `list_tables()` and `query(sql)`, read only, over a SQLite sample database. Port 8002. |
+| sql-server | Python | built | `list_tables()` and `query(sql)`, read only, over the sample shop database in Postgres. Port 8002. |
 | gateway | Python | built (Steps 2–3) | The single address agents use. Checks keys, filters tools, rate limits, audits, and forwards calls. Port 8000. |
 | tickets-server | Java | built (Step 4) | `search(query)` and `get(id)` over 30 sample help desk tickets. Spring Boot with Spring AI. Port 8003. |
+| postgres | (Postgres 18.7) | built (Step 5) | Holds two databases: `shop` (sample data for sql-server) and `toolgate` (the audit log). |
+| redis | (Redis 8.8.6) | running, unused | Started by Compose. The gateway's rate limit moves here in Step 11. |
 | admin-api | Java | *(planned, Step 6)* | Manages agents, keys and rules in Postgres. |
 | audit-service | Java | *(planned, Step 12)* | Saves audit events from a Redis queue to Postgres. |
 
@@ -53,7 +55,7 @@ The rules live in `policy.yaml`. For each agent: a SHA-256 hash of its key, the 
 3. **Permission.** The tool list an agent gets shows only the tools it may use. Every call is checked again before it's forwarded, so guessing a hidden tool's name doesn't help. A hidden tool and a made-up name get the same "not permitted" answer, so the reply doesn't reveal which hidden tools exist.
 4. **Forward**, as in Step 2.
 
-**Audit log.** One SQLite row per tool call and per refused request: time, agent, method, tool, outcome (`allowed`, `blocked` or `error`), reason, duration, and the size of the inputs in bytes. The inputs themselves are never stored, because they can hold private data. Error reasons from tool servers are cut to 200 characters, because they can echo parts of the inputs. `tools/list` requests are not audited, because they don't call any tool.
+**Audit log.** One Postgres row per tool call and per refused request: time, agent, method, tool, outcome (`allowed`, `blocked` or `error`), reason, duration, and the size of the inputs in bytes. The inputs themselves are never stored, because they can hold private data. Error reasons from tool servers are cut to 200 characters, because they can echo parts of the inputs. `tools/list` requests are not audited, because they don't call any tool.
 
 **Why plain SHA-256 for keys:** slow password hashes such as bcrypt exist to stop guessing of short passwords that people choose. Our keys are 256-bit random strings from `make_key.py`, which can't be guessed, so a fast hash is enough and keeps each request fast.
 
@@ -61,7 +63,8 @@ The rules live in `policy.yaml`. For each agent: a SHA-256 hash of its key, the 
 - Requests with a wrong key aren't rate limited, because there's no agent to count them against. Each one also writes an audit row, so a flood of bad requests can grow the audit log. Guessing a key is not practical, but the flood is. Revisit with Kubernetes ingress limits (Step 8).
 - The rate limit lives in one gateway's memory. It resets on restart, and two gateway copies each keep their own count. The PRD fixes this in Step 11.
 - If writing an audit row fails, the gateway logs the error and still returns the call's result. The call has already happened by then, so failing it would not undo it. A broken audit log at startup stops the gateway with a clear error.
-- The audit log grows without limit. Step 12 moves it to Postgres through a queue.
+- The audit log grows without limit. Step 12 puts a queue in front of it.
+- Every tool call waits for its audit row. If Postgres is down, each call waits up to 2 seconds for the write to give up, then still returns its result.
 
 ## tickets-server, the Java tool server (Step 4)
 
@@ -69,6 +72,7 @@ The rules live in `policy.yaml`. For each agent: a SHA-256 hash of its key, the 
 
 - **Stack.** Java 25 (Temurin), Spring Boot 4.2.1, Spring AI 2.1.1, MCP Java SDK 2.2.1, built with the Maven Wrapper (`./mvnw`), which downloads a pinned Maven 3.10.3 and checks its SHA-256. The PRD says Spring AI 2.1.0; 2.1.1 is a bug fix release in the same line.
 - **Tools.** Each tool is a method marked `@McpTool`, with its input marked `@McpToolParam`. Spring AI builds the tool's input schema from the method. The tickets live in `tickets.json` and are loaded once at startup into Java records.
+- **No Host check.** Unlike the Python servers, tickets-server doesn't check the `Host` header (we tested it in Step 5; the `400` seen in Step 4 came from an incomplete test request, not a Host check). It does refuse requests from a web page on another site by their `Origin` (`403`), which is what blocks a browser attack.
 - **Modern only.** `spring.ai.mcp.server.protocol=MODERN` means tickets-server speaks only 2026-07-28. A client using the older handshake versions gets `Missing required header: Mcp-Method`. This doesn't matter behind the gateway, which always speaks 2026-07-28 upstream. Agents that use an older version still work, because they talk to the gateway, not to tickets-server.
 - **Structured output.** `generateOutputSchema = true` makes each tool also return its result as JSON with a schema, like the Python servers do. MCP needs that result to be an object, so `search` returns `{"matches": [...]}` instead of a bare list.
 - **Read only hints.** All six tools (notes, sql and tickets) declare that they only read and don't reach outside services. Without these hints an MCP client must assume a tool might delete data. Found when Inspector labeled the tickets tools "destructive".
@@ -79,13 +83,24 @@ The rules live in `policy.yaml`. For each agent: a SHA-256 hash of its key, the 
 The gateway will check who may call what, but each tool server still refuses unsafe input on its own. That way a bug in the gateway, or a caller that reaches a server directly, can't do much damage.
 
 - **notes-server** loads every note into memory at startup. `read(name)` only accepts a name from that fixed set, so input like `../../etc/passwd` can't reach a file outside the notes folder.
-- **sql-server** has three layers:
-  1. The database is opened read only.
-  2. A SQLite authorizer allows only reading actions. This is needed because read only mode on its own still let `ATTACH` create and write a separate file; we tested it. The authorizer checks what a query does, not what its text starts with.
-  3. At most 100 rows come back, and a query is stopped after 2 seconds.
+- **sql-server** (since Step 5, on Postgres) has four layers:
+  1. It logs in as `sql_reader`, a role that may only `SELECT` the three shop tables. It may not connect to the other databases or make temporary tables, which every role may do by default. Postgres checks this, whatever the query text says.
+  2. Every transaction is read only, set both on the role and by sql-server.
+  3. Each call may hold one statement only. Without this, `SET statement_timeout = 0; SELECT pg_sleep(100)` turns off the time limit for its second half; we tested it, and the sleep really ran. The query is sent as a prepared statement, which Postgres allows to hold only one command.
+  4. At most 100 rows come back, and a query is stopped after 2 seconds (on the role and on each connection).
 
-  Known gap: a query that is allowed but builds one huge value (for example `randomblob(1000000000)`) can use a lot of memory before the time limit stops it. That is acceptable while the server only listens on localhost with fake data. Revisit when it moves to Postgres in Step 5.
+  Known gap: a query that is allowed but builds one huge value (for example `repeat('x', 500000000)`) can use a lot of memory before the time limit stops it. Acceptable while it only holds fake data and only the gateway can reach it.
 - **tickets-server** has no write tools and keeps its tickets in memory. A search query may be at most 200 characters and an id at most 20, so one call can't make it do a huge amount of work. Like the Python servers it listens only on 127.0.0.1, and we checked that it refuses requests that come from a web page on another site (`403`).
+
+## Containers and Postgres (Step 5)
+
+- **Images.** One Dockerfile per service, each in two stages: the first installs libraries or builds the jar, the second gets only the finished result and the service's own files. Python services run on `python:3.14.11-slim-trixie`, tickets-server builds on `eclipse-temurin:25.0.5.1_2-jdk` and runs on `25.0.5.1_2-jre-alpine`. Every base image is pinned by tag and digest. Each service runs as user 10001, not root.
+- **Compose.** `docker-compose.yml` runs the four services plus `postgres:18.7` and `redis:8.8.6`. Only the gateway (8000) and Postgres (5432, for tests and psql) are reachable from the computer, and only on 127.0.0.1. The tool servers are reachable only by the gateway. Our four containers can't write to their own files, have no Linux capabilities, and can't gain more rights.
+- **Settings.** Every address and password comes from environment variables; passwords live only in `.env`. Inside Compose the gateway reads `toolgate.compose.yaml`, which names the servers by their Compose names (`http://notes:8001/mcp`).
+- **Host check.** A server inside a container must listen on `0.0.0.0`, and the Python MCP SDK turns its `Host` header check off completely for that address. We always pass the check's settings ourselves (`common/http_settings.py`), with the service's own Compose name added through `ALLOWED_HOSTS`.
+- **Health.** `/healthz` on the Python services and `/actuator/health` on tickets-server say only that the process is up. They don't check Postgres or the tool servers, because Kubernetes restarts a service whose check fails, and restarting it can't fix something else that is down.
+- **Postgres setup.** `db/init.sh` runs once, when the Postgres volume is empty: it makes the `toolgate_gateway` and `sql_reader` roles and loads `db/shop.sql` and `db/audit.sql`. `servers/sql/seed_db.py` writes `db/shop.sql` from the same fixed random seed as before, so the rows didn't change. The tests build fresh databases from the same SQL files.
+- **Maven in Docker.** The JDK image has no `unzip`, so the Maven Wrapper downloads the `.tar.gz` but still checks it against the `.zip` checksum, and always fails. The Dockerfile downloads Maven 3.10.3 itself with `ADD --checksum` instead.
 
 ## Tradeoffs
 
@@ -93,10 +108,12 @@ The gateway will check who may call what, but each tool server still refuses uns
 
 **2. Tool servers stay separate from the gateway.** Each tool server is its own program, and only the gateway talks to them. A slow or crashing tool server can't take down the gateway or the other servers, each can be scaled and deployed on its own, and adding one is a settings change. The cost is an extra network hop on every call, and one more program to run per tool server. The PRD sets a target of under 20 ms added per call at p99; it gets measured in Step 11.
 
+**3. Tests need a running Postgres.** The tests use the same Postgres as the real system, so they can't pass with SQLite while the real thing breaks, and the read only rules are tested against Postgres itself. The cost: `docker compose up -d postgres` before `pytest`, and CI will need a Postgres service (Step 7).
+
 ## Decisions log
 
 - **Step 1:** Each server is a single module run as a script, with names like `notes_server.py`, not packaged. Different names keep the two test suites from importing the wrong `server` module.
-- **Step 1:** `sample.db` is not committed. `seed_db.py` rebuilds it, with a fixed random seed so the rows are always the same.
+- **Step 1:** `sample.db` is not committed. `seed_db.py` rebuilds it, with a fixed random seed so the rows are always the same. (Step 5: replaced by the committed `db/shop.sql`, still made by `seed_db.py`.)
 - **Step 2:** The gateway uses the low-level MCP `Server` instead of `MCPServer`, because its tool list changes at run time and comes from other servers rather than from Python functions.
 - **Step 2:** Tool names use `_` between server and tool (`notes_search`), so server names can't contain `_`.
 - **Step 2:** Tool lists are refreshed at most every 5 seconds (see above).
@@ -106,3 +123,7 @@ The gateway will check who may call what, but each tool server still refuses uns
 - **Step 4:** tickets-server uses Spring AI's MCP starter, not the plain MCP Java SDK. It's the path the PRD names, and the annotations keep each tool to one method.
 - **Step 4:** Maven runs through the Maven Wrapper (`./mvnw`) so everyone gets the same pinned Maven without installing it. The PRD's done check says `mvn test`; `./mvnw test` is the same thing with the pinned version.
 - **Step 4:** Every tool declares itself read only (bug found in the Step 4 bug hunt).
+- **Step 5:** Postgres 18.7, not 19.0: 19.0's first image came out the day we chose, and 18.7 has a year of fixes.
+- **Step 5:** Colima instead of Docker Desktop to run Docker on the Mac: free, open source and lighter on disk.
+- **Step 5:** sql-server opens a new Postgres connection for each call; the gateway keeps a small pool for audit writes and tests each connection before use (bug found in the Step 5 bug hunt).
+- **Step 5:** Runtime and test libraries are split (`requirements.txt` and `requirements-dev.txt`), so the images don't carry pytest.

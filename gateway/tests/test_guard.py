@@ -15,7 +15,6 @@ from gateway_config import GatewayConfig, UpstreamServer
 from gateway_server import Gateway, Guard, build_app
 from policy import hash_key, parse_policy
 from rate_limit import RateLimiter
-from seed_db import create_sample_db
 
 pytestmark = pytest.mark.anyio
 
@@ -59,8 +58,10 @@ class RecordingClient:
 class Setup:
     """Everything one test needs: the app, its audit log and its clock."""
 
-    def __init__(self, app, audit_log, clock, upstream_calls):
+    def __init__(self, app, audit_log, clock, upstream_calls, gateway, policy):
         self.app = app
+        self.gateway = gateway
+        self.policy = policy
         self.audit_log = audit_log
         self.clock = clock
         self.upstream_calls = upstream_calls
@@ -76,15 +77,12 @@ class Setup:
             async with Client(streamable_http_client(MCP_URL, http_client=http), mode=mode) as client:
                 yield client
 
-    def rows(self):
-        return self.audit_log.rows()
+    async def rows(self):
+        return await self.audit_log.rows()
 
 
 @pytest.fixture
-async def setup(tmp_path, monkeypatch):
-    db_path = tmp_path / "sample.db"
-    create_sample_db(db_path)
-    monkeypatch.setattr(sql_server, "DB_PATH", db_path)
+async def setup(sql_server_on_test_shop, audit_database_url):
 
     upstream_calls = []
 
@@ -114,15 +112,16 @@ async def setup(tmp_path, monkeypatch):
         }
     )
     clock = FakeClock()
-    audit_log = AuditLog(tmp_path / "audit.db")
-    guard = Guard(Gateway(config, connect=connect), audit_log, RateLimiter(clock=clock))
+    audit_log = AuditLog(audit_database_url)
+    gateway = Gateway(config, connect=connect)
+    guard = Guard(gateway, audit_log, RateLimiter(clock=clock))
     app = build_app(guard, policy)
     # The MCP app starts its session manager in its lifespan, which the test
     # transport doesn't run on its own.
     starlette_app = app.app
     async with starlette_app.router.lifespan_context(starlette_app):
-        yield Setup(app, audit_log, clock, upstream_calls)
-    audit_log.close()
+        yield Setup(app, audit_log, clock, upstream_calls, gateway, policy)
+    await audit_log.close()
 
 
 def tool_names(listed):
@@ -158,7 +157,7 @@ async def test_missing_key_is_refused_and_audited(setup):
     assert response.status_code == 401
     assert "missing key" in response.json()["error"]
     assert response.headers["www-authenticate"].startswith("Bearer")
-    rows = setup.rows()
+    rows = (await setup.rows())
     assert len(rows) == 1
     assert rows[0]["agent"] is None
     assert rows[0]["tool"] == "notes_search"
@@ -171,7 +170,7 @@ async def test_wrong_key_is_refused_and_audited(setup):
     async with setup.http_client(headers={"Authorization": "Bearer tg_not_a_real_key"}) as http:
         response = await http.post(MCP_URL, json=tools_call_body("sql_query", {"sql": "SELECT 1"}))
     assert response.status_code == 401
-    rows = setup.rows()
+    rows = (await setup.rows())
     assert rows[0]["reason"] == "wrong key"
     assert rows[0]["tool"] == "sql_query"
     assert setup.upstream_calls == []
@@ -206,7 +205,7 @@ async def test_requests_other_than_post_need_a_key_too(setup):
     async with setup.http_client() as http:
         response = await http.get(MCP_URL)
     assert response.status_code == 401
-    assert setup.rows()[0]["method"] == "HTTP GET"
+    assert (await setup.rows())[0]["method"] == "HTTP GET"
 
 
 async def test_huge_refused_body_is_not_read_into_the_log(setup):
@@ -214,7 +213,7 @@ async def test_huge_refused_body_is_not_read_into_the_log(setup):
     async with setup.http_client() as http:
         response = await http.post(MCP_URL, json=body)
     assert response.status_code == 401
-    rows = setup.rows()
+    rows = (await setup.rows())
     assert rows[0]["method"] == "unknown"
     assert rows[0]["tool"] is None
 
@@ -223,7 +222,7 @@ async def test_refused_body_that_is_not_json_is_handled(setup):
     async with setup.http_client() as http:
         response = await http.post(MCP_URL, content=b"\xff\xfe not json")
     assert response.status_code == 401
-    assert setup.rows()[0]["method"] == "unknown"
+    assert (await setup.rows())[0]["method"] == "unknown"
 
 
 # Tool permissions
@@ -233,7 +232,7 @@ async def test_allowed_call_works_and_is_audited(setup):
     async with setup.mcp_client(READER_KEY) as client:
         result = await client.call_tool("notes_search", {"query": "failover"})
     assert not result.is_error
-    rows = setup.rows()
+    rows = (await setup.rows())
     assert len(rows) == 1
     assert rows[0]["agent"] == "reader"
     assert rows[0]["method"] == "tools/call"
@@ -251,7 +250,7 @@ async def test_blocked_tool_is_not_permitted_and_never_reaches_the_server(setup,
     assert result.is_error
     assert "not permitted" in result.content[0].text
     assert setup.upstream_calls == []
-    rows = setup.rows()
+    rows = (await setup.rows())
     assert rows[-1]["outcome"] == "blocked"
     assert rows[-1]["reason"] == "not permitted"
     assert rows[-1]["tool"] == "sql_query"
@@ -274,15 +273,15 @@ async def test_unknown_tool_inside_an_allowed_pattern_is_audited_as_error(setup)
         result = await client.call_tool("notes_nope", {})
     assert result.is_error
     assert "unknown tool" in result.content[0].text
-    assert setup.rows()[-1]["outcome"] == "error"
-    assert setup.rows()[-1]["reason"] == "unknown tool"
+    assert (await setup.rows())[-1]["outcome"] == "error"
+    assert (await setup.rows())[-1]["reason"] == "unknown tool"
 
 
 async def test_tool_error_is_audited_as_error(setup):
     async with setup.mcp_client(ANALYST_KEY) as client:
         result = await client.call_tool("sql_query", {"sql": "DROP TABLE orders"})
     assert result.is_error
-    row = setup.rows()[-1]
+    row = (await setup.rows())[-1]
     assert row["outcome"] == "error"
     assert row["reason"].startswith("tool error:")
 
@@ -292,7 +291,7 @@ async def test_tool_inputs_are_never_stored(setup):
     async with setup.mcp_client(ANALYST_KEY) as client:
         await client.call_tool("notes_search", {"query": secret})
         await client.call_tool("sql_query", {"sql": f"SELECT '{secret}' FROM nowhere"})
-    for row in setup.rows():
+    for row in (await setup.rows()):
         for value in row.values():
             assert secret not in str(value)
 
@@ -314,7 +313,7 @@ async def test_rate_limit_blocks_extra_calls_then_refills(setup):
         again = await client.call_tool("notes_read", {"name": "glossary"})
         assert not again.is_error
     reasons = []
-    for row in setup.rows():
+    for row in (await setup.rows()):
         reasons.append(row["reason"])
     assert reasons == [None, None, None, "rate limited", None]
 
@@ -345,7 +344,7 @@ async def test_every_call_gets_exactly_one_audit_row(setup):
     async with setup.http_client() as http:
         await http.post(MCP_URL, json=tools_call_body("notes_search", {"query": "x"}))
     outcomes = []
-    for row in setup.rows():
+    for row in (await setup.rows()):
         outcomes.append((row["tool"], row["outcome"]))
     assert outcomes == [
         ("notes_search", "allowed"),
@@ -359,7 +358,7 @@ async def test_guard_refuses_a_call_with_no_agent(setup, tmp_path):
     guard = Guard(Gateway(GatewayConfig([], 1, 1)), setup.audit_log)
     result = await guard.call_tool(None, "notes_search", {})
     assert result.is_error
-    assert setup.rows()[-1]["reason"] == "missing key"
+    assert (await setup.rows())[-1]["reason"] == "missing key"
     assert await guard.list_tools(None) == []
 
 
@@ -367,7 +366,7 @@ class BrokenAuditLog:
     async def write(self, entry):
         raise OSError("disk full")
 
-    def rows(self):
+    async def rows(self):
         return []
 
 
@@ -379,3 +378,41 @@ async def test_refused_request_still_gets_401_when_the_audit_log_fails(setup):
     async with httpx2.AsyncClient(transport=transport, base_url=BASE_URL) as http:
         response = await http.post(MCP_URL, json=tools_call_body("notes_search", {"query": "x"}))
     assert response.status_code == 401
+
+
+# Step 5: Postgres audit log and health check
+
+
+async def test_tool_name_with_nul_is_still_audited(setup):
+    # Postgres text can't hold NUL. Before the fix the audit write failed, so
+    # a call with this name left no row at all.
+    async with setup.mcp_client(READER_KEY) as client:
+        result = await client.call_tool("sql_query\x00", {})
+    assert result.is_error
+    rows = await setup.rows()
+    assert len(rows) == 1
+    assert rows[0]["outcome"] == "blocked"
+    assert rows[0]["tool"] == "sql_query\\0"
+
+
+async def test_healthz_needs_no_key_and_writes_no_audit_row(setup):
+    async with setup.http_client() as http:
+        response = await http.get(BASE_URL + "/healthz")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+    assert await setup.rows() == []
+
+
+async def test_healthz_path_doesnt_open_other_paths(setup):
+    async with setup.http_client() as http:
+        response = await http.post(BASE_URL + "/healthz/../mcp", json=tools_call_body("notes_search", {"query": "x"}))
+    assert response.status_code in (401, 404)
+
+
+async def test_calls_still_work_while_the_audit_database_is_down(setup):
+    down = AuditLog("postgresql://toolgate_gateway:x@127.0.0.1:1/toolgate")
+    guard = Guard(setup.gateway, down)
+    reader = setup.policy.find_agent(READER_KEY)
+    result = await guard.call_tool(reader, "notes_search", {"query": "failover"})
+    assert not result.is_error
+    await down.close()

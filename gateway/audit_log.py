@@ -1,40 +1,29 @@
-"""The audit log: one SQLite row for every tool call and every refused request.
+"""The audit log: one Postgres row for every tool call and every refused request.
 
 Tool inputs are never stored, because they can hold private data. Only their
-size in bytes is kept.
+size in bytes is kept. The table is made by db/audit.sql.
 """
 
-import sqlite3
-import threading
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from pathlib import Path
 
-import anyio
-
-CREATE_TABLE = """
-CREATE TABLE IF NOT EXISTS audit_log (
-    id INTEGER PRIMARY KEY,
-    time TEXT NOT NULL,
-    agent TEXT,
-    method TEXT NOT NULL,
-    tool TEXT,
-    outcome TEXT NOT NULL,
-    reason TEXT,
-    duration_ms REAL NOT NULL,
-    input_bytes INTEGER
-)
-"""
+import psycopg
+from psycopg_pool import AsyncConnectionPool
 
 INSERT_ROW = """
-INSERT INTO audit_log (time, agent, method, tool, outcome, reason, duration_ms, input_bytes)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO audit_log (agent, method, tool, outcome, reason, duration_ms, input_bytes)
+VALUES (%s, %s, %s, %s, %s, %s, %s)
 """
 
 # The outcomes a row can have.
 ALLOWED = "allowed"
 BLOCKED = "blocked"
 ERROR = "error"
+
+CONNECT_TIMEOUT_SECONDS = 3
+# How long one write waits for a free connection. Every tool call waits for
+# its audit row, so while Postgres is down each call is this much slower.
+WRITE_TIMEOUT_SECONDS = 2
+MAX_CONNECTIONS = 4
 
 
 @dataclass(frozen=True)
@@ -48,50 +37,85 @@ class AuditEntry:
     input_bytes: int | None
 
 
-class AuditLog:
-    def __init__(self, path: Path):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # Writes run in worker threads (see write), so the connection must be
-        # usable from more than one thread; the lock makes sure only one
-        # thread uses it at a time.
-        self.connection = sqlite3.connect(path, check_same_thread=False, autocommit=True)
-        self.lock = threading.Lock()
-        with self.lock:
-            # WAL lets someone read the log while the gateway writes to it.
-            self.connection.execute("PRAGMA journal_mode=WAL")
-            self.connection.execute(CREATE_TABLE)
+def without_nul(text: str | None) -> str | None:
+    # Postgres text can't hold the NUL character, so a tool name like
+    # "notes\x00" would make the write fail and the call go unrecorded.
+    if text is None:
+        return None
+    return text.replace("\x00", "\\0")
 
-    def write_now(self, entry: AuditEntry) -> None:
+
+class AuditLogError(Exception):
+    pass
+
+
+def check_connection(database_url: str) -> None:
+    """Connect once and make sure we may add rows to the table. Used at
+    startup, so a wrong setting stops the gateway at once instead of failing
+    every call later."""
+    try:
+        with psycopg.connect(database_url, connect_timeout=CONNECT_TIMEOUT_SECONDS) as connection:
+            row = connection.execute("SELECT has_table_privilege('audit_log', 'INSERT')").fetchone()
+    except psycopg.Error as error:
+        raise AuditLogError(f"cannot use the audit database: {error}") from None
+    if not row[0]:
+        raise AuditLogError("the audit database user may not add rows to audit_log")
+
+
+class AuditLog:
+    def __init__(self, database_url: str):
+        # A pool keeps a few connections open, so a write doesn't pay for a new
+        # connection each time, and it replaces connections that broke (for
+        # example after Postgres restarts).
+        self.pool = AsyncConnectionPool(
+            database_url,
+            min_size=1,
+            max_size=MAX_CONNECTIONS,
+            timeout=WRITE_TIMEOUT_SECONDS,
+            kwargs={"connect_timeout": CONNECT_TIMEOUT_SECONDS, "autocommit": True},
+            # Test each connection before handing it out. Without this, after
+            # Postgres restarts the pool hands out dead connections and audit
+            # rows are lost (found in the Step 5 bug hunt). It costs one tiny
+            # round trip per write.
+            check=AsyncConnectionPool.check_connection,
+            open=False,
+        )
+        self.is_open = False
+
+    async def open(self) -> None:
+        # The pool has to be opened inside the running event loop, which
+        # doesn't exist yet when the gateway builds this object.
+        if not self.is_open:
+            self.is_open = True
+            await self.pool.open(wait=False)
+
+    async def write(self, entry: AuditEntry) -> None:
+        await self.open()
         values = (
-            datetime.now(UTC).isoformat(timespec="milliseconds"),
-            entry.agent,
-            entry.method,
-            entry.tool,
+            without_nul(entry.agent),
+            without_nul(entry.method),
+            without_nul(entry.tool),
             entry.outcome,
-            entry.reason,
+            without_nul(entry.reason),
             round(entry.duration_ms, 2),
             entry.input_bytes,
         )
-        with self.lock:
-            self.connection.execute(INSERT_ROW, values)
+        async with self.pool.connection() as connection:
+            await connection.execute(INSERT_ROW, values)
 
-    async def write(self, entry: AuditEntry) -> None:
-        # SQLite blocks while it writes to disk. Running it in a worker thread
-        # keeps the gateway free to serve other agents in the meantime.
-        await anyio.to_thread.run_sync(self.write_now, entry)
-
-    def rows(self) -> list[dict]:
+    async def rows(self) -> list[dict]:
         """Every row, oldest first. For tests and for checking the log by hand."""
-        with self.lock:
-            cursor = self.connection.execute("SELECT * FROM audit_log ORDER BY id")
+        await self.open()
+        async with self.pool.connection() as connection:
+            cursor = await connection.execute("SELECT * FROM audit_log ORDER BY id")
             names = []
             for column in cursor.description:
-                names.append(column[0])
+                names.append(column.name)
             result = []
-            for row in cursor.fetchall():
+            for row in await cursor.fetchall():
                 result.append(dict(zip(names, row)))
         return result
 
-    def close(self) -> None:
-        with self.lock:
-            self.connection.close()
+    async def close(self) -> None:
+        if self.is_open:
+            await self.pool.close()

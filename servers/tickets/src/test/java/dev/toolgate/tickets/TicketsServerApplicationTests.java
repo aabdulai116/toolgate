@@ -14,6 +14,11 @@ import io.modelcontextprotocol.modern.McpSchema.Tool;
 import io.modelcontextprotocol.modern.client.McpClient;
 import io.modelcontextprotocol.modern.client.McpSyncClient;
 import io.modelcontextprotocol.modern.client.transport.HttpClientMcpTransport;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -97,5 +102,25 @@ class TicketsServerApplicationTests {
     void missingArgumentIsAnErrorResult() {
         CallToolResult result = client.tool("search").arguments(Map.of()).call();
         assertTrue(Boolean.TRUE.equals(result.isError()));
+    }
+
+    private HttpResponse<String> get(String path) throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path)).GET().build();
+        return HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    @Test
+    void healthSaysUpWithoutDetails() throws Exception {
+        HttpResponse<String> response = get("/actuator/health");
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().contains("\"status\":\"UP\""), response.body());
+        // No details about disk, database or other parts of the service.
+        assertFalse(response.body().contains("components"), response.body());
+    }
+
+    @Test
+    void otherActuatorEndpointsAreNotExposed() throws Exception {
+        assertEquals(404, get("/actuator/env").statusCode());
+        assertEquals(404, get("/actuator/beans").statusCode());
     }
 }

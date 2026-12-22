@@ -2,7 +2,7 @@
 
 ToolGate is a gateway that sits between AI agents and the tool servers they use over MCP (Model Context Protocol). Agents connect to one address instead of to every tool server. The gateway checks each agent's key, shows it only the tools it may use, limits how fast it can call them, and records every call in an audit log.
 
-**Status: work in progress, Step 4 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. Everything runs on one computer for now. The full plan is in [docs/PRD.md](docs/PRD.md).
+**Status: work in progress, Step 5 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. Each runs in its own Docker container, and one command starts everything, with Postgres and Redis. The full plan is in [docs/PRD.md](docs/PRD.md).
 
 <!-- A 2 minute demo video goes here once the project is finished. -->
 
@@ -14,15 +14,18 @@ flowchart LR
     gateway --> notes["notes-server<br/>port 8001"]
     gateway --> sql["sql-server<br/>port 8002"]
     gateway --> tickets["tickets-server (Java)<br/>port 8003"]
-    gateway --> audit[("audit log<br/>SQLite")]
+    gateway --> audit[("Postgres<br/>audit log")]
+    sql --> shop[("Postgres<br/>shop data, read only")]
 ```
+
+Each box runs in its own Docker container, started together by [docker-compose.yml](docker-compose.yml). Only the gateway is reachable from outside; the tool servers can only be reached by the gateway. Redis runs too, but nothing uses it until Step 11.
 
 The agent sees each tool with its server's name in front: `notes_search`, `notes_read`, `sql_list_tables`, `sql_query`, `tickets_search` and `tickets_get`. Which of those it sees depends on its key.
 
 | Part | Language | What it does |
 |---|---|---|
 | [notes-server](servers/notes/notes_server.py) | Python | Searches and reads 20 sample notes. |
-| [sql-server](servers/sql/sql_server.py) | Python | Runs read only `SELECT` queries on a small sample shop database. |
+| [sql-server](servers/sql/sql_server.py) | Python | Runs read only `SELECT` queries on a small sample shop database in Postgres, as a database user that can only read. |
 | [tickets-server](servers/tickets/src/main/java/dev/toolgate/tickets/TicketTools.java) | Java (Spring Boot) | Searches and reads 30 sample help desk tickets. The gateway needed no code change to use it, because it only speaks MCP. |
 | [gateway](gateway/gateway_server.py) | Python | One address for all tools. Checks each agent's key, shows and allows only its tools, limits its calls per minute, forwards each call to the right server, and writes an audit row for every call. |
 
@@ -30,15 +33,14 @@ The tool servers are listed in [toolgate.yaml](toolgate.yaml). The agents, and w
 
 ## Run it on your computer
 
-You need Python 3.12 or newer (developed on 3.14) and Java 25, for example [Eclipse Temurin](https://adoptium.net). You don't need to install Maven; `./mvnw` downloads the pinned version. If `java -version` doesn't say 25, point `JAVA_HOME` at your Java 25 folder first. Run these from the repo folder.
+You need Docker (for example [Colima](https://github.com/abiosoft/colima) or Docker Desktop), Python 3.12 or newer (developed on 3.14) for the keys, demo and tests, and Java 25 (for example [Eclipse Temurin](https://adoptium.net)) for the Java tests. If `java -version` doesn't say 25, point `JAVA_HOME` at your Java 25 folder first. You don't need to install Maven; `./mvnw` downloads the pinned version. Run these from the repo folder.
 
 Set up once:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/python servers/sql/seed_db.py
-(cd servers/tickets && ./mvnw -q package -DskipTests)
+.venv/bin/pip install -r requirements-dev.txt
+cp .env.example .env
 ```
 
 Make a key for each agent. Run this twice, once for `reader` and once for `analyst`:
@@ -47,24 +49,18 @@ Make a key for each agent. Run this twice, once for `reader` and once for `analy
 .venv/bin/python gateway/make_key.py
 ```
 
-Each run prints a `key` and a `key_sha256`. Put the `key_sha256` in [policy.yaml](policy.yaml) under that agent. Copy [.env.example](.env.example) to `.env` and put the keys in it. Git ignores `.env`, so the keys never get committed.
-
-Start each part in its own terminal:
+Each run prints a `key` and a `key_sha256`. Put the `key_sha256` in [policy.yaml](policy.yaml) under that agent, and the key in `.env`. Then make the three Postgres passwords for `.env` (run this three times):
 
 ```bash
-.venv/bin/python servers/notes/notes_server.py
+python3 -c "import secrets; print(secrets.token_hex(24))"
 ```
 
-```bash
-.venv/bin/python servers/sql/sql_server.py
-```
+Git ignores `.env`, so the keys and passwords never get committed.
+
+Build and start everything (the first build takes a few minutes):
 
 ```bash
-java -jar servers/tickets/target/tickets-server-0.0.1-SNAPSHOT.jar
-```
-
-```bash
-.venv/bin/python gateway/gateway_server.py
+docker compose up --build --wait
 ```
 
 Then act as an agent. As `reader`, `notes_search` works and `sql_query` is not permitted:
@@ -81,15 +77,20 @@ set -a; . ./.env; set +a; TOOLGATE_KEY=$TOOLGATE_ANALYST_KEY .venv/bin/python ga
 
 Any MCP client works too, as long as it sends the header `Authorization: Bearer <agent key>` to `http://127.0.0.1:8000/mcp`.
 
-Every call is written to `gateway/audit.db`. To see the latest rows:
+Every call is written to the audit log in Postgres. To see the latest rows:
 
 ```bash
-sqlite3 -header -column gateway/audit.db "SELECT time, agent, tool, outcome, reason, input_bytes FROM audit_log ORDER BY id DESC LIMIT 10"
+docker compose exec postgres psql -U postgres -d toolgate -c "SELECT time, agent, tool, outcome, reason, input_bytes FROM audit_log ORDER BY id DESC LIMIT 10"
 ```
+
+Stop everything with `docker compose down`. Add `-v` to also delete the database, for example after changing the Postgres passwords in `.env`.
 
 ## Run the tests
 
+The Python tests need Postgres running:
+
 ```bash
+docker compose up -d --wait postgres
 .venv/bin/python -m pytest -q
 (cd servers/tickets && ./mvnw test)
 ```

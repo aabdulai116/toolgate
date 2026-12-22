@@ -1,15 +1,15 @@
-"""Build the fake sample database that sql-server reads.
+"""Write db/shop.sql, the fake sample data that sql-server reads.
 
 Run: python servers/sql/seed_db.py
 The data is made up. A fixed random seed makes every run produce the same rows,
-so tests can count on them.
+so tests can count on them. The file is committed; Postgres loads it the first
+time it starts (see db/init.sh). A test checks that it is up to date.
 """
 
 import random
-import sqlite3
 from pathlib import Path
 
-DEFAULT_PATH = Path(__file__).parent / "sample.db"
+OUTPUT_PATH = Path(__file__).resolve().parents[2] / "db" / "shop.sql"
 
 PRODUCTS = [
     ("Mechanical keyboard", "hardware", 8900),
@@ -46,62 +46,74 @@ ORDER_COUNT = 40
 
 SCHEMA = """
 CREATE TABLE products (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    category TEXT NOT NULL,
-    price_cents INTEGER NOT NULL
+    id integer PRIMARY KEY,
+    name text NOT NULL,
+    category text NOT NULL,
+    price_cents integer NOT NULL
 );
 CREATE TABLE customers (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    city TEXT NOT NULL
+    id integer PRIMARY KEY,
+    name text NOT NULL,
+    city text NOT NULL
 );
 CREATE TABLE orders (
-    id INTEGER PRIMARY KEY,
-    customer_id INTEGER NOT NULL REFERENCES customers(id),
-    product_id INTEGER NOT NULL REFERENCES products(id),
-    quantity INTEGER NOT NULL,
-    ordered_on TEXT NOT NULL
+    id integer PRIMARY KEY,
+    customer_id integer NOT NULL REFERENCES customers(id),
+    product_id integer NOT NULL REFERENCES products(id),
+    quantity integer NOT NULL,
+    ordered_on date NOT NULL
 );
 """
 
+ACCESS = """
+-- sql_reader may read these tables and nothing else. It may not make
+-- temporary tables either, which every role may do by default.
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO sql_reader;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+DO $$
+BEGIN
+    EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', current_database());
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO sql_reader', current_database());
+END
+$$;
+"""
 
-def create_sample_db(path: Path) -> None:
-    # Always start from an empty file so reruns give the same result.
-    if path.exists():
-        path.unlink()
 
+def sql_text(value: str) -> str:
+    # Doubling single quotes is how SQL writes a quote inside a string.
+    escaped = value.replace("'", "''")
+    return "'" + escaped + "'"
+
+
+def build_shop_sql() -> str:
     rng = random.Random(42)
-    connection = sqlite3.connect(path)
-    try:
-        connection.executescript(SCHEMA)
-        connection.executemany(
-            "INSERT INTO products (name, category, price_cents) VALUES (?, ?, ?)",
-            PRODUCTS,
-        )
-        connection.executemany(
-            "INSERT INTO customers (name, city) VALUES (?, ?)",
-            CUSTOMERS,
+    lines = ["-- Made by servers/sql/seed_db.py. Do not edit by hand.", SCHEMA]
+
+    product_id = 0
+    for name, category, price_cents in PRODUCTS:
+        product_id += 1
+        lines.append(
+            f"INSERT INTO products VALUES ({product_id}, {sql_text(name)}, {sql_text(category)}, {price_cents});"
         )
 
-        orders = []
-        for _ in range(ORDER_COUNT):
-            customer_id = rng.randint(1, len(CUSTOMERS))
-            product_id = rng.randint(1, len(PRODUCTS))
-            quantity = rng.randint(1, 3)
-            month = rng.randint(1, 11)
-            day = rng.randint(1, 28)
-            ordered_on = f"2026-{month:02d}-{day:02d}"
-            orders.append((customer_id, product_id, quantity, ordered_on))
-        connection.executemany(
-            "INSERT INTO orders (customer_id, product_id, quantity, ordered_on) VALUES (?, ?, ?, ?)",
-            orders,
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    customer_id = 0
+    for name, city in CUSTOMERS:
+        customer_id += 1
+        lines.append(f"INSERT INTO customers VALUES ({customer_id}, {sql_text(name)}, {sql_text(city)});")
+
+    for order_id in range(1, ORDER_COUNT + 1):
+        customer = rng.randint(1, len(CUSTOMERS))
+        product = rng.randint(1, len(PRODUCTS))
+        quantity = rng.randint(1, 3)
+        month = rng.randint(1, 11)
+        day = rng.randint(1, 28)
+        ordered_on = f"2026-{month:02d}-{day:02d}"
+        lines.append(f"INSERT INTO orders VALUES ({order_id}, {customer}, {product}, {quantity}, '{ordered_on}');")
+
+    lines.append(ACCESS)
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":
-    create_sample_db(DEFAULT_PATH)
-    print(f"Wrote {DEFAULT_PATH}")
+    OUTPUT_PATH.write_text(build_shop_sql())
+    print(f"Wrote {OUTPUT_PATH}")

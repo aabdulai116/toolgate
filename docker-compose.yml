@@ -1,0 +1,113 @@
+# Runs all of ToolGate: four services of ours plus Postgres and Redis.
+#   docker compose up --build
+# Passwords and keys come from .env (see .env.example), never from this file.
+# Only the gateway and Postgres are reachable from this computer, and only on
+# 127.0.0.1. The tool servers can only be reached by the gateway.
+
+name: toolgate
+
+services:
+  # Settings shared by our four services: no file writes, no Linux
+  # capabilities, and no way to gain more rights than they start with.
+  notes:
+    build:
+      context: .
+      dockerfile: servers/notes/Dockerfile
+    image: toolgate/notes-server:dev
+    environment:
+      ALLOWED_HOSTS: notes
+    <<: &locked-down
+      read_only: true
+      cap_drop: [ALL]
+      security_opt: ["no-new-privileges:true"]
+    healthcheck: &python-health
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ['PORT'] + '/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  sql:
+    build:
+      context: .
+      dockerfile: servers/sql/Dockerfile
+    image: toolgate/sql-server:dev
+    environment:
+      ALLOWED_HOSTS: sql
+      SQL_DATABASE_URL: postgresql://sql_reader:${SQL_READER_DB_PASSWORD}@postgres:5432/shop
+    <<: *locked-down
+    healthcheck: *python-health
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  tickets:
+    build:
+      context: servers/tickets
+    image: toolgate/tickets-server:dev
+    <<: *locked-down
+    tmpfs:
+      # Tomcat, the web server inside Spring Boot, needs a folder to write to.
+      - /tmp
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8003/actuator/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    image: toolgate/gateway:dev
+    environment:
+      TOOLGATE_AUDIT_DATABASE_URL: postgresql://toolgate_gateway:${GATEWAY_DB_PASSWORD}@postgres:5432/toolgate
+    volumes:
+      - ./toolgate.compose.yaml:/config/toolgate.yaml:ro
+      - ./policy.yaml:/config/policy.yaml:ro
+    ports:
+      - "127.0.0.1:8000:8000"
+    <<: *locked-down
+    healthcheck: *python-health
+    depends_on:
+      postgres:
+        condition: service_healthy
+      notes:
+        condition: service_healthy
+      sql:
+        condition: service_healthy
+      tickets:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:18.7-alpine3.25@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      GATEWAY_DB_PASSWORD: ${GATEWAY_DB_PASSWORD:?set GATEWAY_DB_PASSWORD in .env}
+      SQL_READER_DB_PASSWORD: ${SQL_READER_DB_PASSWORD:?set SQL_READER_DB_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./db:/toolgate-db:ro
+      - ./db/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    ports:
+      # Published so the tests and psql can reach it from this computer.
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
+    healthcheck:
+      # Over TCP on purpose: while the first-start scripts run, Postgres only
+      # listens on a local socket, so this check stays red until they finish.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    # Not used yet. The gateway moves its rate limit counts here in Step 11.
+    image: redis:8.8.6-alpine@sha256:4b830f6ad71812b89ad3b7763b41db50258020b466deed3be33cfd60b40a0180
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  postgres-data:
