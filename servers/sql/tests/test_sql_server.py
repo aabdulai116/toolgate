@@ -1,25 +1,41 @@
-import hashlib
+import os
 
+import psycopg
 import pytest
 from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 
+import seed_db
 import sql_server
-from seed_db import create_sample_db
+from conftest import postgres_conninfo
 from sql_server import list_tables, mcp, query
 
 
+@pytest.fixture(scope="module")
+def shop_database(make_test_database):
+    """One fresh copy of the sample shop database for this file. The tests
+    only read it, and some check that it didn't change."""
+    return make_test_database("shop.sql")
+
+
 @pytest.fixture(autouse=True)
-def sample_db(tmp_path, monkeypatch):
-    """Give every test its own fresh copy of the sample database."""
-    path = tmp_path / "sample.db"
-    create_sample_db(path)
-    monkeypatch.setattr(sql_server, "DB_PATH", path)
-    return path
+def as_sql_reader(shop_database, monkeypatch):
+    url = postgres_conninfo("sql_reader", os.environ["SQL_READER_DB_PASSWORD"], shop_database)
+    monkeypatch.setattr(sql_server, "DATABASE_URL", url)
 
 
-def file_hash(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def row_counts(postgres_admin, database):
+    conninfo = postgres_admin.replace("dbname=postgres", f"dbname={database}")
+    with psycopg.connect(conninfo) as connection:
+        counts = []
+        for table in ["customers", "orders", "products"]:
+            counts.append(connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+    return counts
+
+
+def test_shop_sql_file_is_up_to_date():
+    # db/shop.sql is made by seed_db.py; this catches an edit to one without the other.
+    assert seed_db.OUTPUT_PATH.read_text() == seed_db.build_shop_sql()
 
 
 def test_list_tables_shows_tables_and_columns():
@@ -36,6 +52,11 @@ def test_select_returns_columns_and_rows():
     assert result["truncated"] is False
 
 
+def test_percent_sign_in_sql_works():
+    result = query("SELECT name FROM customers WHERE name LIKE 'A%'")
+    assert result["rows"] == [["Ada Okafor"]]
+
+
 def test_join_and_aggregate_work():
     result = query(
         "SELECT p.category, SUM(o.quantity) FROM orders o "
@@ -45,8 +66,17 @@ def test_join_and_aggregate_work():
     assert categories == ["hardware", "software", "training"]
 
 
+def test_postgres_types_become_json_values():
+    result = query("SELECT avg(quantity) > 1, min(ordered_on), avg(quantity)::numeric(4,2), ARRAY[1,2] FROM orders")
+    row = result["rows"][0]
+    assert row[0] is True
+    assert row[1] == "2026-01-04"
+    assert isinstance(row[2], float)
+    assert row[3] == "[1, 2]"
+
+
 def test_result_is_capped_at_max_rows():
-    result = query("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 500) SELECT x FROM n")
+    result = query("SELECT x FROM generate_series(1, 500) AS x")
     assert len(result["rows"]) == sql_server.MAX_ROWS
     assert result["truncated"] is True
 
@@ -54,60 +84,68 @@ def test_result_is_capped_at_max_rows():
 @pytest.mark.parametrize(
     "sql",
     [
-        "INSERT INTO customers (name, city) VALUES ('Eve', 'Nowhere')",
+        "INSERT INTO customers (id, name, city) VALUES (99, 'Eve', 'Nowhere')",
         "UPDATE products SET price_cents = 0",
         "DELETE FROM orders",
         "DROP TABLE orders",
-        "CREATE TABLE extra (x)",
-        "PRAGMA table_info(orders)",
+        "CREATE TABLE extra (x int)",
+        "CREATE TEMP TABLE extra (x int)",
+        "TRUNCATE orders",
+        "SELECT pg_read_file('/etc/passwd')",
     ],
 )
-def test_non_select_statements_are_refused(sql, sample_db):
-    before = file_hash(sample_db)
+def test_changes_are_refused(sql, postgres_admin, shop_database):
+    before = row_counts(postgres_admin, shop_database)
     with pytest.raises(ToolError, match="only SELECT"):
         query(sql)
-    assert file_hash(sample_db) == before
+    assert row_counts(postgres_admin, shop_database) == before
 
 
-def test_attach_cannot_create_another_file(tmp_path):
-    # This is the hole that read only mode alone leaves open.
-    other = tmp_path / "other.db"
+def test_turning_off_read_only_doesnt_help(postgres_admin, shop_database):
+    before = row_counts(postgres_admin, shop_database)
+    with pytest.raises(ToolError):
+        query("SET default_transaction_read_only = off")
     with pytest.raises(ToolError, match="only SELECT"):
-        query(f"ATTACH '{other}' AS other")
-    assert not other.exists()
+        query("DELETE FROM orders")
+    assert row_counts(postgres_admin, shop_database) == before
 
 
-def test_vacuum_into_cannot_write_a_copy(tmp_path):
-    copy = tmp_path / "copy.db"
-    with pytest.raises(ToolError, match="only SELECT"):
-        query(f"VACUUM INTO '{copy}'")
-    assert not copy.exists()
+def test_two_statements_are_refused(postgres_admin, shop_database):
+    before = row_counts(postgres_admin, shop_database)
+    with pytest.raises(ToolError, match="one statement"):
+        query("SELECT 1; DELETE FROM orders")
+    assert row_counts(postgres_admin, shop_database) == before
+
+
+def test_time_limit_cant_be_turned_off_in_the_same_call():
+    with pytest.raises(ToolError, match="one statement"):
+        query("SET statement_timeout = 0; SELECT pg_sleep(5)")
 
 
 def test_bytes_come_back_as_hex_text():
-    result = query("SELECT X'00FF10' AS raw")
+    result = query("SELECT '\\x00ff10'::bytea AS raw")
     assert result["rows"] == [["00ff10"]]
 
 
 @pytest.mark.anyio
 async def test_mcp_client_can_receive_bytes_result():
-    # Raw bytes can't go into JSON, so before the fix this crashed the tool.
     async with Client(mcp) as client:
-        result = await client.call_tool("query", {"sql": "SELECT randomblob(4)"})
+        result = await client.call_tool("query", {"sql": "SELECT 'abc'::bytea"})
     assert not result.is_error
-
-
-def test_two_statements_are_refused():
-    with pytest.raises(ToolError):
-        query("SELECT 1; DELETE FROM orders")
-    result = query("SELECT COUNT(*) FROM orders")
-    assert result["rows"] == [[40]]
+    assert result.structured_content["rows"] == [["616263"]]
 
 
 def test_runaway_query_hits_time_limit(monkeypatch):
     monkeypatch.setattr(sql_server, "TIME_LIMIT_SECONDS", 0.2)
     with pytest.raises(ToolError, match="took longer"):
-        query("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) SELECT COUNT(*) FROM n")
+        query("SELECT pg_sleep(3)")
+
+
+def test_other_databases_are_out_of_reach(monkeypatch):
+    url = postgres_conninfo("sql_reader", os.environ["SQL_READER_DB_PASSWORD"], "postgres")
+    monkeypatch.setattr(sql_server, "DATABASE_URL", url)
+    with pytest.raises(ToolError, match="unavailable"):
+        query("SELECT 1")
 
 
 def test_syntax_error_gives_clear_error():
@@ -116,7 +154,7 @@ def test_syntax_error_gives_clear_error():
 
 
 def test_unknown_table_gives_clear_error():
-    with pytest.raises(ToolError, match="no such table"):
+    with pytest.raises(ToolError, match='relation "invoices" does not exist'):
         query("SELECT * FROM invoices")
 
 
@@ -125,9 +163,15 @@ def test_empty_sql_is_refused():
         query("  ")
 
 
-def test_missing_database_gives_clear_error(monkeypatch, tmp_path):
-    monkeypatch.setattr(sql_server, "DB_PATH", tmp_path / "missing.db")
-    with pytest.raises(ToolError, match="seed_db.py"):
+def test_database_down_gives_clear_error(monkeypatch):
+    monkeypatch.setattr(sql_server, "DATABASE_URL", "postgresql://sql_reader:x@127.0.0.1:1/shop")
+    with pytest.raises(ToolError, match="database is unavailable"):
+        query("SELECT 1")
+
+
+def test_missing_setting_gives_clear_error(monkeypatch):
+    monkeypatch.setattr(sql_server, "DATABASE_URL", "")
+    with pytest.raises(ToolError, match="SQL_DATABASE_URL"):
         query("SELECT 1")
 
 

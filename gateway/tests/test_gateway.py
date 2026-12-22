@@ -9,7 +9,6 @@ import notes_server
 import sql_server
 from gateway_config import GatewayConfig, UpstreamServer
 from gateway_server import Gateway
-from seed_db import create_sample_db
 
 pytestmark = pytest.mark.anyio
 
@@ -71,11 +70,8 @@ def make_gateway(upstreams, list_timeout=2.0, call_timeout=10.0):
 
 
 @pytest.fixture
-def real_upstreams(tmp_path, monkeypatch):
+def real_upstreams(sql_server_on_test_shop):
     """notes-server and sql-server, reached in memory."""
-    db_path = tmp_path / "sample.db"
-    create_sample_db(db_path)
-    monkeypatch.setattr(sql_server, "DB_PATH", db_path)
     return {
         "notes": lambda: Client(notes_server.mcp),
         "sql": lambda: Client(sql_server.mcp),

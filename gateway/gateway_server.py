@@ -8,7 +8,6 @@ an MCP client to the tool servers at the same time.
 
 import logging
 import os
-import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
@@ -23,11 +22,15 @@ from mcp import Client
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel.server import Server
 from mcp.shared.exceptions import MCPError
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette import routing
 
-from audit_log import ALLOWED, BLOCKED, ERROR, AuditEntry, AuditLog
+from audit_log import ALLOWED, BLOCKED, ERROR, AuditEntry, AuditLog, AuditLogError, check_connection
 from auth import AgentKeyMiddleware, agent_from_scope, input_size
 from gateway_config import ConfigError, GatewayConfig, UpstreamServer, load_config
 from policy import AgentPolicy, Policy, PolicyError, load_policy
+from http_settings import listen_host, transport_security
 from rate_limit import RateLimiter
 
 # The gateway talks to tool servers in the stateless MCP version, so each
@@ -43,7 +46,6 @@ MIN_REFRESH_INTERVAL_SECONDS = 5.0
 REPO_ROOT = Path(__file__).parent.parent
 DEFAULT_CONFIG_PATH = REPO_ROOT / "toolgate.yaml"
 DEFAULT_POLICY_PATH = REPO_ROOT / "policy.yaml"
-DEFAULT_AUDIT_DB_PATH = REPO_ROOT / "gateway" / "audit.db"
 
 # Upstream error text can echo parts of the tool's inputs, so only this much
 # of it goes into the audit log's reason column.
@@ -353,9 +355,19 @@ def build_server(guard: Guard) -> Server:
     )
 
 
-def build_app(guard: Guard, policy: Policy, host: str = "127.0.0.1"):
+async def healthz(request: Request) -> JSONResponse:
+    # Says the process is up and serving HTTP. It doesn't check the tool
+    # servers or Postgres: Kubernetes restarts a service whose health check
+    # fails, and restarting the gateway can't fix them.
+    return JSONResponse({"status": "ok"})
+
+
+def build_app(guard: Guard, policy: Policy):
     server = build_server(guard)
-    app = server.streamable_http_app(host=host)
+    app = server.streamable_http_app(
+        transport_security=transport_security(),
+        custom_starlette_routes=[routing.Route("/healthz", healthz, methods=["GET"])],
+    )
     return AgentKeyMiddleware(app, policy, guard.audit_log)
 
 
@@ -363,7 +375,8 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     config_path = Path(os.environ.get("TOOLGATE_CONFIG", DEFAULT_CONFIG_PATH))
     policy_path = Path(os.environ.get("TOOLGATE_POLICY", DEFAULT_POLICY_PATH))
-    audit_path = Path(os.environ.get("TOOLGATE_AUDIT_DB", DEFAULT_AUDIT_DB_PATH))
+    # For example postgresql://toolgate_gateway:<password>@127.0.0.1:5432/toolgate
+    audit_database_url = os.environ.get("TOOLGATE_AUDIT_DATABASE_URL", "")
     try:
         config = load_config(config_path)
     except ConfigError as error:
@@ -372,16 +385,18 @@ def main() -> None:
         policy = load_policy(policy_path)
     except PolicyError as error:
         raise SystemExit(f"policy error: {error}") from None
+    if not audit_database_url:
+        raise SystemExit("audit log error: set TOOLGATE_AUDIT_DATABASE_URL (see README)")
     try:
-        audit_log = AuditLog(audit_path)
-    except (OSError, sqlite3.Error) as error:
-        raise SystemExit(f"audit log error: cannot open {audit_path}: {error}") from None
+        check_connection(audit_database_url)
+    except AuditLogError as error:
+        raise SystemExit(f"audit log error: {error}") from None
+    audit_log = AuditLog(audit_database_url)
     gateway = Gateway(config)
     guard = Guard(gateway, audit_log)
-    host = "127.0.0.1"
     port = int(os.environ.get("PORT", "8000"))
-    logger.info("loaded %d agents from %s; audit log at %s", len(policy.agents), policy_path, audit_path)
-    uvicorn.run(build_app(guard, policy, host), host=host, port=port)
+    logger.info("loaded %d agents from %s", len(policy.agents), policy_path)
+    uvicorn.run(build_app(guard, policy), host=listen_host(), port=port)
 
 
 if __name__ == "__main__":

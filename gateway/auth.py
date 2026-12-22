@@ -17,6 +17,7 @@ logger = logging.getLogger("toolgate.gateway")
 
 # The key under which the agent is stored in the request's state.
 AGENT_STATE_KEY = "toolgate_agent"
+HEALTH_PATH = "/healthz"
 
 # A refused request's body is read only to note what it asked for in the audit
 # log. Reading stops here so a huge body can't use up memory.
@@ -106,6 +107,11 @@ class AgentKeyMiddleware:
     async def __call__(self, scope, receive, send) -> None:
         # Lifespan messages (startup and shutdown) carry no key and pass through.
         if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        # The health check must work without a key, so Docker and Kubernetes
+        # can call it. It reveals nothing but "ok".
+        if scope["path"] == HEALTH_PATH:
             await self.app(scope, receive, send)
             return
 
