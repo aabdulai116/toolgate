@@ -1,0 +1,11 @@
+# Keep secrets, local state and big folders out of every image build.
+.env
+.env.*
+!.env.example
+.git
+.venv
+**/__pycache__
+**/.pytest_cache
+**/target
+**/*.db
+**/*.db-*
