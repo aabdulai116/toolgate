@@ -7,6 +7,10 @@ from typing import TypedDict
 import mcp_types
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+
+from http_settings import listen_host, transport_security
 
 NOTES_DIR = Path(__file__).parent / "notes"
 MAX_QUERY_LENGTH = 200
@@ -83,6 +87,13 @@ def read(name: str) -> str:
     return NOTES[name]
 
 
+@mcp.custom_route("/healthz", methods=["GET"])
+async def healthz(request: Request) -> JSONResponse:
+    # Says the process is up and serving HTTP. The notes are loaded at
+    # startup, so if the process is up they are there.
+    return JSONResponse({"status": "ok"})
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8001"))
-    mcp.run("streamable-http", host="127.0.0.1", port=port)
+    mcp.run("streamable-http", host=listen_host(), port=port, transport_security=transport_security())
