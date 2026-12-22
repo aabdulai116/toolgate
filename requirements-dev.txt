@@ -1,0 +1,8 @@
+# Generated from requirements-dev.in in a venv that already has requirements.txt:
+# pip freeze, minus the lines already in requirements.txt
+-r requirements.txt
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+Pygments==2.21.1
+pytest==9.2.0
