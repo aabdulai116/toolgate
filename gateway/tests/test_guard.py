@@ -13,7 +13,7 @@ import sql_server
 from audit_log import AuditLog
 from gateway_config import GatewayConfig, UpstreamServer
 from gateway_server import Gateway, Guard, build_app
-from policy import hash_key, parse_policy
+from policy import AgentPolicy, Policy, hash_key
 from rate_limit import RateLimiter
 
 pytestmark = pytest.mark.anyio
@@ -98,24 +98,24 @@ async def setup(sql_server_on_test_shop, audit_database_url):
         list_timeout_seconds=2,
         call_timeout_seconds=10,
     )
-    policy = parse_policy(
-        {
-            "agents": [
-                {"name": "reader", "key_sha256": hash_key(READER_KEY), "tools": ["notes_*"], "calls_per_minute": 3},
-                {
-                    "name": "analyst",
-                    "key_sha256": hash_key(ANALYST_KEY),
-                    "tools": ["notes_*", "sql_*"],
-                    "calls_per_minute": 60,
-                },
-            ]
-        }
+    reader = AgentPolicy(
+        name="reader",
+        key_hashes=(hash_key(READER_KEY),),
+        tool_patterns=("notes_*",),
+        calls_per_minute=3,
     )
+    analyst = AgentPolicy(
+        name="analyst",
+        key_hashes=(hash_key(ANALYST_KEY),),
+        tool_patterns=("notes_*", "sql_*"),
+        calls_per_minute=60,
+    )
+    policy = Policy(agents=(reader, analyst))
     clock = FakeClock()
     audit_log = AuditLog(audit_database_url)
     gateway = Gateway(config, connect=connect)
     guard = Guard(gateway, audit_log, RateLimiter(clock=clock))
-    app = build_app(guard, policy)
+    app = build_app(guard, lambda: policy)
     # The MCP app starts its session manager in its lifespan, which the test
     # transport doesn't run on its own.
     starlette_app = app.app
@@ -373,7 +373,7 @@ class BrokenAuditLog:
 async def test_refused_request_still_gets_401_when_the_audit_log_fails(setup):
     from auth import AgentKeyMiddleware
 
-    middleware = AgentKeyMiddleware(setup.app.app, setup.app.policy, BrokenAuditLog())
+    middleware = AgentKeyMiddleware(setup.app.app, setup.app.rules, BrokenAuditLog())
     transport = httpx2.ASGITransport(app=middleware)
     async with httpx2.AsyncClient(transport=transport, base_url=BASE_URL) as http:
         response = await http.post(MCP_URL, json=tools_call_body("notes_search", {"query": "x"}))

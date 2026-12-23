@@ -29,9 +29,10 @@ from starlette import routing
 from audit_log import ALLOWED, BLOCKED, ERROR, AuditEntry, AuditLog, AuditLogError, check_connection
 from auth import AgentKeyMiddleware, agent_from_scope, input_size
 from gateway_config import ConfigError, GatewayConfig, UpstreamServer, load_config
-from policy import AgentPolicy, Policy, PolicyError, load_policy
+from policy import AgentPolicy, Policy
 from http_settings import listen_host, transport_security
 from rate_limit import RateLimiter
+from rules import RulesError, RulesStore, refresh_seconds_from_setting
 
 # The gateway talks to tool servers in the stateless MCP version, so each
 # forwarded call stands on its own and no session has to be kept alive.
@@ -45,7 +46,6 @@ MIN_REFRESH_INTERVAL_SECONDS = 5.0
 
 REPO_ROOT = Path(__file__).parent.parent
 DEFAULT_CONFIG_PATH = REPO_ROOT / "toolgate.yaml"
-DEFAULT_POLICY_PATH = REPO_ROOT / "policy.yaml"
 
 # Upstream error text can echo parts of the tool's inputs, so only this much
 # of it goes into the audit log's reason column.
@@ -244,7 +244,7 @@ def first_text(result: types.CallToolResult) -> str:
 
 
 class Guard:
-    """The rules from policy.yaml, applied to each MCP request."""
+    """The agent rules, applied to each MCP request."""
 
     def __init__(self, gateway: Gateway, audit_log: AuditLog, rate_limiter: RateLimiter | None = None):
         self.gateway = gateway
@@ -362,41 +362,48 @@ async def healthz(request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok"})
 
 
-def build_app(guard: Guard, policy: Policy):
+def build_app(guard: Guard, rules: Callable[[], Policy]):
     server = build_server(guard)
     app = server.streamable_http_app(
         transport_security=transport_security(),
         custom_starlette_routes=[routing.Route("/healthz", healthz, methods=["GET"])],
     )
-    return AgentKeyMiddleware(app, policy, guard.audit_log)
+    return AgentKeyMiddleware(app, rules, guard.audit_log)
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     config_path = Path(os.environ.get("TOOLGATE_CONFIG", DEFAULT_CONFIG_PATH))
-    policy_path = Path(os.environ.get("TOOLGATE_POLICY", DEFAULT_POLICY_PATH))
-    # For example postgresql://toolgate_gateway:<password>@127.0.0.1:5432/toolgate
-    audit_database_url = os.environ.get("TOOLGATE_AUDIT_DATABASE_URL", "")
+    # One database holds the audit log and the agent rules. For example
+    # postgresql://toolgate_gateway:<password>@127.0.0.1:5432/toolgate
+    database_url = os.environ.get("TOOLGATE_DATABASE_URL", "")
     try:
         config = load_config(config_path)
     except ConfigError as error:
         raise SystemExit(f"config error: {error}") from None
+    if not database_url:
+        raise SystemExit("database error: set TOOLGATE_DATABASE_URL (see README)")
     try:
-        policy = load_policy(policy_path)
-    except PolicyError as error:
-        raise SystemExit(f"policy error: {error}") from None
-    if not audit_database_url:
-        raise SystemExit("audit log error: set TOOLGATE_AUDIT_DATABASE_URL (see README)")
-    try:
-        check_connection(audit_database_url)
+        check_connection(database_url)
     except AuditLogError as error:
         raise SystemExit(f"audit log error: {error}") from None
-    audit_log = AuditLog(audit_database_url)
+    try:
+        refresh_seconds = refresh_seconds_from_setting(os.environ.get("TOOLGATE_RULES_REFRESH_SECONDS", ""))
+        rules = RulesStore(database_url, refresh_seconds)
+        # Load once before serving, so a broken setup fails here with one
+        # clear line instead of refusing every agent later.
+        policy = rules.load_now()
+    except RulesError as error:
+        raise SystemExit(f"rules error: {error}") from None
+    if len(policy.agents) == 0:
+        logger.warning("no agents yet: add them through admin-api (see README)")
+    rules.start()
+    audit_log = AuditLog(database_url)
     gateway = Gateway(config)
     guard = Guard(gateway, audit_log)
     port = int(os.environ.get("PORT", "8000"))
-    logger.info("loaded %d agents from %s", len(policy.agents), policy_path)
-    uvicorn.run(build_app(guard, policy), host=listen_host(), port=port)
+    logger.info("reading agent rules from Postgres every %g seconds", refresh_seconds)
+    uvicorn.run(build_app(guard, rules.current), host=listen_host(), port=port)
 
 
 if __name__ == "__main__":

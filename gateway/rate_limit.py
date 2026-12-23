@@ -20,7 +20,7 @@ class TokenBucket:
         self.tokens = self.capacity
         self.last_refill = clock()
 
-    def try_take(self) -> bool:
+    def refill(self) -> None:
         now = self.clock()
         elapsed = now - self.last_refill
         # monotonic clocks never go backwards, but a test clock could; don't
@@ -28,6 +28,18 @@ class TokenBucket:
         if elapsed > 0:
             self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_per_second)
         self.last_refill = now
+
+    def change_limit(self, calls_per_minute: int) -> None:
+        # Count the refill at the old rate up to now, then switch. Tokens
+        # already saved are kept, but never more than the new limit, so
+        # lowering a limit takes effect at once.
+        self.refill()
+        self.capacity = float(calls_per_minute)
+        self.refill_per_second = calls_per_minute / 60.0
+        self.tokens = min(self.tokens, self.capacity)
+
+    def try_take(self) -> bool:
+        self.refill()
         if self.tokens >= 1:
             self.tokens = self.tokens - 1
             return True
@@ -50,6 +62,9 @@ class RateLimiter:
         if bucket is None:
             bucket = TokenBucket(calls_per_minute, self.clock)
             self.buckets[agent_name] = bucket
+        elif bucket.capacity != calls_per_minute:
+            # The limit was changed through admin-api since the bucket was made.
+            bucket.change_limit(calls_per_minute)
         return bucket.try_take()
 
     def seconds_until_next_token(self, agent_name: str) -> float:
