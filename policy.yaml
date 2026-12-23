@@ -1,12 +1,11 @@
-# Which agents may use the gateway, and what each may do.
-# Only a SHA-256 hash of each key is stored here, never the key itself.
-# Make a new key and its hash with: .venv/bin/python gateway/make_key.py
+# The starting agents: what each may use and how often.
+# Load them into admin-api with: .venv/bin/python scripts/seed_agents.py
+# After that, admin-api and Postgres hold the rules; the gateway never reads
+# this file. Keys aren't kept here: the script asks admin-api for them.
 agents:
   - name: reader
-    key_sha256: 12bcfbe1e3cddb8cbe640889f7d65e613cde0b7c5d170c8d47959df6354a046f
     tools: ["notes_*"]
     calls_per_minute: 30
   - name: analyst
-    key_sha256: d5bfc325bfbd284e05507eb92ee017f7fb00edda8b2defa93e47c19269759950
     tools: ["notes_*", "sql_*", "tickets_*"]
     calls_per_minute: 60

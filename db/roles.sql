@@ -1,7 +1,11 @@
--- The two roles the services log in as. Neither is a superuser.
+-- The three roles the services log in as. None is a superuser.
 
--- The gateway writes audit rows. It gets rights on its own table only (audit.sql).
+-- The gateway writes audit rows and reads the agent rules (see toolgate.sql).
 CREATE ROLE toolgate_gateway LOGIN PASSWORD :'gateway_password';
+
+-- admin-api owns the agent rules: it makes their tables (through Flyway) and
+-- changes them. It gets nothing else (see toolgate.sql).
+CREATE ROLE toolgate_admin LOGIN PASSWORD :'admin_password';
 
 -- sql-server runs questions from agents, so it gets the least: read only,
 -- with time limits set on the role itself. sql-server sets them too; these

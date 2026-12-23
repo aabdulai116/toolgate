@@ -8,6 +8,7 @@ where the MCP handlers read it back.
 import json
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 from audit_log import BLOCKED, AuditEntry, AuditLog
@@ -99,9 +100,11 @@ def describe_request(scope: dict, body: bytes) -> tuple[str, str | None, int | N
 
 
 class AgentKeyMiddleware:
-    def __init__(self, app, policy: Policy, audit_log: AuditLog):
+    def __init__(self, app, rules: Callable[[], Policy], audit_log: AuditLog):
         self.app = app
-        self.policy = policy
+        # A function, not a Policy, because the rules are replaced every few
+        # seconds; each request asks for the latest ones.
+        self.rules = rules
         self.audit_log = audit_log
 
     async def __call__(self, scope, receive, send) -> None:
@@ -119,7 +122,7 @@ class AgentKeyMiddleware:
         key = read_bearer_key(scope)
         agent = None
         if key is not None:
-            agent = self.policy.find_agent(key)
+            agent = self.rules().find_agent(key)
 
         if agent is None:
             if key is None:

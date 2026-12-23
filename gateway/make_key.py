@@ -1,7 +1,8 @@
 """Make a new agent key and print it with its hash.
 
-Put the hash in policy.yaml and keep the key itself somewhere private, such as
-a .env file. The key is shown only once; the gateway never stores it.
+Since Step 6, admin-api makes the keys and stores their hashes. This script is
+left for making a key by hand, for example in a test. Keep any key private,
+for example in .env; the gateway never stores the key itself.
 """
 
 import secrets

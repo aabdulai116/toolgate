@@ -14,7 +14,8 @@ from psycopg.conninfo import make_conninfo
 
 REPO_ROOT = Path(__file__).parent
 DB_FOLDER = REPO_ROOT / "db"
-ROLES = ["toolgate_gateway", "sql_reader"]
+MIGRATIONS_FOLDER = REPO_ROOT / "services" / "admin-api" / "src" / "main" / "resources" / "db" / "migration"
+ROLES = ["toolgate_gateway", "sql_reader", "toolgate_admin"]
 
 
 def load_dotenv() -> None:
@@ -62,7 +63,7 @@ def postgres_admin() -> str:
         pytest.fail(f"cannot reach Postgres for the tests: {error}\nStart it with: docker compose up -d --wait postgres")
     if len(found) != len(ROLES):
         pytest.fail(
-            "Postgres is missing the toolgate roles, so its volume was made before db/init.sh existed. "
+            "Postgres is missing some toolgate roles, so its volume was made by an older db/init.sh. "
             "Reset it with: docker compose down -v && docker compose up -d --wait postgres"
         )
     return conninfo
@@ -108,14 +109,36 @@ def sql_server_on_test_shop(shop_database_url, monkeypatch):
 
 
 @pytest.fixture(scope="session")
-def audit_database(make_test_database) -> str:
-    return make_test_database("audit.sql")
+def toolgate_database(make_test_database) -> str:
+    """A copy of the toolgate database: the audit log and the admin tables.
+
+    The admin tables come from the same Flyway files admin-api runs, applied
+    as toolgate_admin, the role admin-api logs in as. That way the gateway's
+    read rights come from the same default privileges as in production.
+    """
+    name = make_test_database("toolgate.sql")
+    admin_conninfo = postgres_conninfo("toolgate_admin", required_env("ADMIN_DB_PASSWORD"), name)
+    with psycopg.connect(admin_conninfo, autocommit=True) as admin:
+        admin.execute("SET search_path TO admin")
+        for migration in sorted(MIGRATIONS_FOLDER.glob("V*.sql")):
+            admin.execute(migration.read_text(encoding="utf-8"))
+    return name
 
 
 @pytest.fixture
-def audit_database_url(audit_database, postgres_admin) -> str:
+def audit_database_url(toolgate_database, postgres_admin) -> str:
     """An empty audit_log table for each test, reached as toolgate_gateway."""
-    owner_conninfo = postgres_conninfo("postgres", required_env("POSTGRES_PASSWORD"), audit_database)
+    owner_conninfo = postgres_conninfo("postgres", required_env("POSTGRES_PASSWORD"), toolgate_database)
     with psycopg.connect(owner_conninfo, autocommit=True) as owner:
         owner.execute("TRUNCATE audit_log RESTART IDENTITY")
-    return postgres_conninfo("toolgate_gateway", required_env("GATEWAY_DB_PASSWORD"), audit_database)
+    return postgres_conninfo("toolgate_gateway", required_env("GATEWAY_DB_PASSWORD"), toolgate_database)
+
+
+@pytest.fixture
+def admin_tables(toolgate_database) -> str:
+    """Empty admin tables for each test. Returns a conninfo for toolgate_admin,
+    which tests use to add agents the way admin-api would."""
+    admin_conninfo = postgres_conninfo("toolgate_admin", required_env("ADMIN_DB_PASSWORD"), toolgate_database)
+    with psycopg.connect(admin_conninfo, autocommit=True) as admin:
+        admin.execute("TRUNCATE admin.agent_tools, admin.agent_keys, admin.agents, admin.admin_log RESTART IDENTITY")
+    return admin_conninfo

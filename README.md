@@ -2,7 +2,7 @@
 
 ToolGate is a gateway that sits between AI agents and the tool servers they use over MCP (Model Context Protocol). Agents connect to one address instead of to every tool server. The gateway checks each agent's key, shows it only the tools it may use, limits how fast it can call them, and records every call in an audit log.
 
-**Status: work in progress, Step 5 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. Each runs in its own Docker container, and one command starts everything, with Postgres and Redis. The full plan is in [docs/PRD.md](docs/PRD.md).
+**Status: work in progress, Step 6 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. The full plan is in [docs/PRD.md](docs/PRD.md).
 
 <!-- A 2 minute demo video goes here once the project is finished. -->
 
@@ -15,10 +15,13 @@ flowchart LR
     gateway --> sql["sql-server<br/>port 8002"]
     gateway --> tickets["tickets-server (Java)<br/>port 8003"]
     gateway --> audit[("Postgres<br/>audit log")]
+    gateway -. "reads the rules<br/>every 10 s" .-> rules[("Postgres<br/>agents, keys, rules")]
+    admin["you, the admin<br/>(admin token)"] -->|REST over HTTP| adminapi["admin-api (Java)<br/>port 8090"]
+    adminapi --> rules
     sql --> shop[("Postgres<br/>shop data, read only")]
 ```
 
-Each box runs in its own Docker container, started together by [docker-compose.yml](docker-compose.yml). Only the gateway is reachable from outside; the tool servers can only be reached by the gateway. Redis runs too, but nothing uses it until Step 11.
+Each box runs in its own Docker container, started together by [docker-compose.yml](docker-compose.yml). Only the gateway and admin-api are reachable from outside, and only from this computer; the tool servers can only be reached by the gateway. Redis runs too, but nothing uses it until Step 11.
 
 The agent sees each tool with its server's name in front: `notes_search`, `notes_read`, `sql_list_tables`, `sql_query`, `tickets_search` and `tickets_get`. Which of those it sees depends on its key.
 
@@ -27,13 +30,14 @@ The agent sees each tool with its server's name in front: `notes_search`, `notes
 | [notes-server](servers/notes/notes_server.py) | Python | Searches and reads 20 sample notes. |
 | [sql-server](servers/sql/sql_server.py) | Python | Runs read only `SELECT` queries on a small sample shop database in Postgres, as a database user that can only read. |
 | [tickets-server](servers/tickets/src/main/java/dev/toolgate/tickets/TicketTools.java) | Java (Spring Boot) | Searches and reads 30 sample help desk tickets. The gateway needed no code change to use it, because it only speaks MCP. |
-| [gateway](gateway/gateway_server.py) | Python | One address for all tools. Checks each agent's key, shows and allows only its tools, limits its calls per minute, forwards each call to the right server, and writes an audit row for every call. |
+| [gateway](gateway/gateway_server.py) | Python | One address for all tools. Checks each agent's key, shows and allows only its tools, limits its calls per minute, forwards each call to the right server, and writes an audit row for every call. Reads the agent rules from Postgres every 10 seconds. |
+| [admin-api](services/admin-api/src/main/java/dev/toolgate/admin/AgentController.java) | Java (Spring Boot) | A REST API for managing agents: add one, set its tools and rate limit, give it a key, turn a key off. Saves everything in Postgres and writes each change to an `admin_log` table. |
 
-The tool servers are listed in [toolgate.yaml](toolgate.yaml). The agents, and what each may do, are in [policy.yaml](policy.yaml). It holds only a hash of each agent's key, never the key itself. It ships with two agents: `reader` (notes tools only, 30 calls a minute) and `analyst` (notes, sql and tickets tools, 60 calls a minute).
+The tool servers are listed in [toolgate.yaml](toolgate.yaml). The agents live in Postgres and are managed through admin-api. [policy.yaml](policy.yaml) holds the two starting agents, `reader` (notes tools only, 30 calls a minute) and `analyst` (notes, sql and tickets tools, 60 calls a minute), which [scripts/seed_agents.py](scripts/seed_agents.py) loads through admin-api. Only a hash of each key is stored, never the key itself.
 
 ## Run it on your computer
 
-You need Docker (for example [Colima](https://github.com/abiosoft/colima) or Docker Desktop), Python 3.12 or newer (developed on 3.14) for the keys, demo and tests, and Java 25 (for example [Eclipse Temurin](https://adoptium.net)) for the Java tests. If `java -version` doesn't say 25, point `JAVA_HOME` at your Java 25 folder first. You don't need to install Maven; `./mvnw` downloads the pinned version. Run these from the repo folder.
+You need Docker (for example [Colima](https://github.com/abiosoft/colima) or Docker Desktop), Python 3.12 or newer (developed on 3.14) for the setup script, demo and tests, and Java 25 (for example [Eclipse Temurin](https://adoptium.net)) for the Java tests. If `java -version` doesn't say 25, point `JAVA_HOME` at your Java 25 folder first. You don't need to install Maven; `./mvnw` downloads the pinned version. Run these from the repo folder. With Colima, keep the repo inside your home folder: Colima only shares that folder with Docker, and Postgres can't read its setup files from anywhere else.
 
 Set up once:
 
@@ -43,19 +47,17 @@ python3 -m venv .venv
 cp .env.example .env
 ```
 
-Make a key for each agent. Run this twice, once for `reader` and once for `analyst`:
+Fill in `.env`: the admin token and the four Postgres passwords. Make the token with the first command, and each password with the second:
 
 ```bash
-.venv/bin/python gateway/make_key.py
+python3 -c "import secrets; print(secrets.token_hex(32))"
 ```
-
-Each run prints a `key` and a `key_sha256`. Put the `key_sha256` in [policy.yaml](policy.yaml) under that agent, and the key in `.env`. Then make the three Postgres passwords for `.env` (run this three times):
 
 ```bash
 python3 -c "import secrets; print(secrets.token_hex(24))"
 ```
 
-Git ignores `.env`, so the keys and passwords never get committed.
+Git ignores `.env`, so the token and passwords never get committed.
 
 Build and start everything (the first build takes a few minutes):
 
@@ -63,7 +65,15 @@ Build and start everything (the first build takes a few minutes):
 docker compose up --build --wait
 ```
 
-Then act as an agent. As `reader`, `notes_search` works and `sql_query` is not permitted:
+If you ran an earlier step before, your Postgres data was made without the admin tables' user. Reset it once with `docker compose down -v`, then start again.
+
+Load the two starting agents from `policy.yaml`. The script creates them through admin-api and prints a new key for each. Put the two `TOOLGATE_..._KEY` lines it prints in `.env` in place of the `tg_replace_me` lines:
+
+```bash
+set -a; . ./.env; set +a; .venv/bin/python scripts/seed_agents.py
+```
+
+The gateway reads new rules every 10 seconds, so wait 10 seconds before using a new key. Then act as an agent. As `reader`, `notes_search` works and `sql_query` is not permitted:
 
 ```bash
 set -a; . ./.env; set +a; TOOLGATE_KEY=$TOOLGATE_READER_KEY .venv/bin/python gateway/demo_agent.py
@@ -77,10 +87,54 @@ set -a; . ./.env; set +a; TOOLGATE_KEY=$TOOLGATE_ANALYST_KEY .venv/bin/python ga
 
 Any MCP client works too, as long as it sends the header `Authorization: Bearer <agent key>` to `http://127.0.0.1:8000/mcp`.
 
-Every call is written to the audit log in Postgres. To see the latest rows:
+### Manage agents with admin-api
+
+Every request needs the admin token. Load it into your shell first:
+
+```bash
+set -a; . ./.env; set +a
+```
+
+Add an agent that may make 20 calls a minute, let it use the notes tools, and give it a key. The key is shown only once:
+
+```bash
+curl -X POST http://127.0.0.1:8090/agents -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"name": "notes-bot", "calls_per_minute": 20}'
+```
+
+```bash
+curl -X PUT http://127.0.0.1:8090/agents/notes-bot/tools -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"tools": ["notes_*"]}'
+```
+
+```bash
+curl -X POST http://127.0.0.1:8090/agents/notes-bot/keys -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+Change its rate limit, list all agents, and turn a key off by its `id` (the key stays in the database, marked as off):
+
+```bash
+curl -X PUT http://127.0.0.1:8090/agents/notes-bot/rate-limit -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"calls_per_minute": 5}'
+```
+
+```bash
+curl http://127.0.0.1:8090/agents -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+```bash
+curl -X DELETE http://127.0.0.1:8090/keys/3 -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+Changes reach the gateway within 10 seconds. A key you turn off keeps working until then.
+
+### See the logs
+
+Every tool call is written to the audit log, and every admin change to `admin_log`:
 
 ```bash
 docker compose exec postgres psql -U postgres -d toolgate -c "SELECT time, agent, tool, outcome, reason, input_bytes FROM audit_log ORDER BY id DESC LIMIT 10"
+```
+
+```bash
+docker compose exec postgres psql -U postgres -d toolgate -c "SELECT time, action, agent, detail FROM admin.admin_log ORDER BY id"
 ```
 
 Stop everything with `docker compose down`. Add `-v` to also delete the database, for example after changing the Postgres passwords in `.env`.
@@ -92,6 +146,16 @@ The Python tests need Postgres running:
 ```bash
 docker compose up -d --wait postgres
 .venv/bin/python -m pytest -q
+```
+
+The Java tests for admin-api start their own Postgres in Docker with [Testcontainers](https://testcontainers.com). With Colima, tell Testcontainers where Docker is first:
+
+```bash
+export DOCKER_HOST=unix://$HOME/.colima/default/docker.sock TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
+```
+
+```bash
+(cd services/admin-api && ./mvnw test)
 (cd servers/tickets && ./mvnw test)
 ```
 

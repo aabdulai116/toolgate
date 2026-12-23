@@ -109,3 +109,26 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
 - Containers: all run as user 10001 with read only files; the tool servers, Redis and Postgres (except on 127.0.0.1) aren't reachable from outside; no `.env`, tests or passwords in any image. Stopping the sql container gave "the sql server is unavailable right now" while tickets kept working.
 - Done check: `docker compose up --build --wait` started all six containers, all healthy. The Step 3 done check passed through the containers: reader's `notes_search` worked, `sql_query` got "not permitted", a request with no key got 401, and the audit rows were in Postgres. `docker images` showed the four images. Passed.
 - Not done yet: the fresh clone run, because it needs more free disk space.
+
+## Step 6: An admin API in Java (December 2026)
+
+**What I asked:** Build admin-api in Spring Boot with JPA, Flyway, validation and Testcontainers: add agents, set their tools and rate limits, make keys and turn them off, protected by one admin token, with every change in an `admin_log` table. Make the gateway read the rules from Postgres instead of `policy.yaml`, every 10 seconds (I changed the PRD's 30). Before starting, I also had it do the Step 5 fresh clone run it couldn't do last time for lack of disk space; it passed.
+
+**What it got wrong, or what we caught:**
+- Several of its own tests were wrong at first, not the code: plain SQL in a test looked in the wrong schema; one test put two refused inserts in one transaction, where Postgres refuses everything after the first; and one rate limit test expected the wrong number, which the code had right.
+- Its first done check sent incomplete MCP requests with curl (MCP 2026-07-28 also needs `Mcp-Method` and `Mcp-Name` headers), so the tool calls never reached the tools. It said so and found the header names in the SDK before trying again.
+- Its first timing of "how long until a turned off key stops working" was too rough to trust (whole seconds, with sleeps in between). It measured again to the hundredth of a second.
+- The bug hunt found real problems, each with a test that failed first:
+  - **admin-api stored something other than what was sent.** By default Jackson stored `1.5` as `1` and `"5"` as `5`, kept the second of two `name` fields, and silently ignored unknown fields such as `tools` sent to `POST /agents`. Now all are refused with `400`, and bodies over 64 KB too.
+  - **admin-api with Postgres down** answered `500` after up to 30 seconds, and its health check went `DOWN`, which in Kubernetes would restart it again and again. Now it answers `503` within about 3 seconds and health stays `UP`. Putting each old setting back made the test fail (30.05 seconds; `503` from health).
+  - **The refresh drifted.** Waiting 10 seconds after each read finished, instead of starting reads 10 seconds apart, pushed each read later by the time the last one took.
+  - **`admin_log` filled with changes that changed nothing**, like "calls_per_minute: 30 -> 30", every time the setup script ran. Found in the fresh clone run. Setting a value to what it already is now changes and logs nothing.
+
+**How we checked:**
+- 41 admin-api tests (MockMvc tests for every address and error, repository tests and a database-down test, all on a real Postgres through Testcontainers), 20 tickets-server tests, and 217 Python tests, including new tests for reading the rules from Postgres, the refresh, rate limit changes and the setup script.
+- Over real HTTP: path tricks around the health check (`--path-as-is`, encoded dots, `;`), wrong or missing tokens, odd bodies, and 20 creates of the same name at once (one `201`, nineteen `409`, one row).
+- Checked that each database user reaches only its own data: the gateway can't change the rules, admin-api's user can't read the audit log or the shop data.
+- Restarted Postgres under the running system: the gateway kept its rules and kept serving, and both services recovered by themselves.
+- Turned keys off at random moments: refused after 1.8 to 6.5 seconds, never more than 10.
+- Done check with curl and the admin token only: created an agent allowed `notes_*`, got its key, `notes_search` worked through the gateway, `sql_query` was "not permitted", the key was refused 4.68 seconds after turning it off and on every call after that, and `admin_log` showed all four changes. Passed.
+- Fresh clone of the branch, following the README word for word: all seven containers healthy, the setup script made two keys (and none on a second run), the demos and every admin-api `curl` in the README worked, and all tests passed.

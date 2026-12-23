@@ -34,32 +34,39 @@ def test_bad_config_exits_with_one_clear_line(tmp_path):
     assert_one_clear_line(result, "config error")
 
 
-def test_bad_policy_exits_with_one_clear_line(tmp_path):
-    bad_policy = tmp_path / "policy.yaml"
-    bad_policy.write_text("agents: []\n", encoding="utf-8")
-    result = run_gateway({"TOOLGATE_POLICY": str(bad_policy)})
-    assert_one_clear_line(result, "policy error")
-
-
 def test_missing_audit_database_setting_exits_with_one_clear_line():
     result = run_gateway({})
-    assert_one_clear_line(result, "set TOOLGATE_AUDIT_DATABASE_URL")
+    assert_one_clear_line(result, "database error: set TOOLGATE_DATABASE_URL")
 
 
 def test_unreachable_audit_database_exits_with_one_clear_line():
-    result = run_gateway({"TOOLGATE_AUDIT_DATABASE_URL": "postgresql://toolgate_gateway:x@127.0.0.1:1/toolgate"})
+    result = run_gateway({"TOOLGATE_DATABASE_URL": "postgresql://toolgate_gateway:x@127.0.0.1:1/toolgate"})
     assert_one_clear_line(result, "audit log error: cannot use the audit database")
 
 
-def test_wrong_password_exits_without_showing_it(audit_database):
-    url = postgres_conninfo("toolgate_gateway", "not-the-password-123", audit_database)
-    result = run_gateway({"TOOLGATE_AUDIT_DATABASE_URL": url})
+def test_wrong_password_exits_without_showing_it(toolgate_database):
+    url = postgres_conninfo("toolgate_gateway", "not-the-password-123", toolgate_database)
+    result = run_gateway({"TOOLGATE_DATABASE_URL": url})
     assert_one_clear_line(result, "password authentication failed")
     assert "not-the-password-123" not in result.stderr
 
 
-def test_user_that_cant_write_the_audit_log_exits_with_one_clear_line(audit_database):
+def test_user_that_cant_write_the_audit_log_exits_with_one_clear_line(toolgate_database):
     # sql_reader exists but has no rights on audit_log or even to connect.
-    url = postgres_conninfo("sql_reader", os.environ["SQL_READER_DB_PASSWORD"], audit_database)
-    result = run_gateway({"TOOLGATE_AUDIT_DATABASE_URL": url})
+    url = postgres_conninfo("sql_reader", os.environ["SQL_READER_DB_PASSWORD"], toolgate_database)
+    result = run_gateway({"TOOLGATE_DATABASE_URL": url})
     assert_one_clear_line(result, "audit log error")
+
+
+def test_bad_refresh_setting_exits_with_one_clear_line(audit_database_url, admin_tables):
+    for value in ["soon", "0", "0.5", "301", "nan", "inf", "-10"]:
+        result = run_gateway({"TOOLGATE_DATABASE_URL": audit_database_url, "TOOLGATE_RULES_REFRESH_SECONDS": value})
+        assert_one_clear_line(result, "rules error: TOOLGATE_RULES_REFRESH_SECONDS must be")
+
+
+def test_missing_admin_tables_exit_with_one_clear_line(make_test_database):
+    # A toolgate database where admin-api has never run, so Flyway never made the tables.
+    name = make_test_database("toolgate.sql")
+    url = postgres_conninfo("toolgate_gateway", os.environ["GATEWAY_DB_PASSWORD"], name)
+    result = run_gateway({"TOOLGATE_DATABASE_URL": url})
+    assert_one_clear_line(result, "rules error: cannot read the agent rules")

@@ -54,22 +54,48 @@ services:
       timeout: 3s
       retries: 40
 
+  admin-api:
+    build:
+      context: services/admin-api
+    image: toolgate/admin-api:dev
+    environment:
+      ADMIN_DATABASE_URL: jdbc:postgresql://postgres:5432/toolgate
+      ADMIN_DB_PASSWORD: ${ADMIN_DB_PASSWORD:?set ADMIN_DB_PASSWORD in .env}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+    ports:
+      # Published, on this computer only, so you can call it with curl.
+      - "127.0.0.1:8090:8090"
+    <<: *locked-down
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8090/actuator/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   gateway:
     build:
       context: .
       dockerfile: gateway/Dockerfile
     image: toolgate/gateway:dev
     environment:
-      TOOLGATE_AUDIT_DATABASE_URL: postgresql://toolgate_gateway:${GATEWAY_DB_PASSWORD}@postgres:5432/toolgate
+      TOOLGATE_DATABASE_URL: postgresql://toolgate_gateway:${GATEWAY_DB_PASSWORD}@postgres:5432/toolgate
     volumes:
       - ./toolgate.compose.yaml:/config/toolgate.yaml:ro
-      - ./policy.yaml:/config/policy.yaml:ro
     ports:
       - "127.0.0.1:8000:8000"
     <<: *locked-down
     healthcheck: *python-health
     depends_on:
       postgres:
+        condition: service_healthy
+      # admin-api makes the rules tables (with Flyway) when it starts, and
+      # the gateway reads them as soon as it starts.
+      admin-api:
         condition: service_healthy
       notes:
         condition: service_healthy
@@ -84,6 +110,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       GATEWAY_DB_PASSWORD: ${GATEWAY_DB_PASSWORD:?set GATEWAY_DB_PASSWORD in .env}
       SQL_READER_DB_PASSWORD: ${SQL_READER_DB_PASSWORD:?set SQL_READER_DB_PASSWORD in .env}
+      ADMIN_DB_PASSWORD: ${ADMIN_DB_PASSWORD:?set ADMIN_DB_PASSWORD in .env}
     volumes:
       - postgres-data:/var/lib/postgresql
       - ./db:/toolgate-db:ro

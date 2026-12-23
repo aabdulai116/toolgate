@@ -1,6 +1,6 @@
 # ToolGate design
 
-Status: Step 5 of 12. Two Python tool servers, one Java tool server and the gateway exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log to Postgres. Sections marked *(planned)* describe parts that are not built yet.
+Status: Step 6 of 12. Two Python tool servers, one Java tool server, the gateway and the Java admin API exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log to Postgres. It reads the agent rules from Postgres, where admin-api manages them. Sections marked *(planned)* describe parts that are not built yet.
 
 ## Problem
 
@@ -31,7 +31,7 @@ AI agents do work by calling tools over MCP (Model Context Protocol). When every
 | tickets-server | Java | built (Step 4) | `search(query)` and `get(id)` over 30 sample help desk tickets. Spring Boot with Spring AI. Port 8003. |
 | postgres | (Postgres 18.7) | built (Step 5) | Holds two databases: `shop` (sample data for sql-server) and `toolgate` (the audit log). |
 | redis | (Redis 8.8.6) | running, unused | Started by Compose. The gateway's rate limit moves here in Step 11. |
-| admin-api | Java | *(planned, Step 6)* | Manages agents, keys and rules in Postgres. |
+| admin-api | Java | built (Step 6) | REST API that manages agents, keys and rules in Postgres. Port 8090. |
 | audit-service | Java | *(planned, Step 12)* | Saves audit events from a Redis queue to Postgres. |
 
 All servers speak MCP version 2026-07-28 over Streamable HTTP at the path `/mcp`. In that version each request stands on its own, with no session kept between calls.
@@ -48,7 +48,7 @@ All servers speak MCP version 2026-07-28 over Streamable HTTP at the path `/mcp`
 
 ## The rules (Step 3)
 
-The rules live in `policy.yaml`. For each agent: a SHA-256 hash of its key, the tools it may use (patterns like `notes_*`), and its calls per minute. A request goes through four checks, in this order:
+For each agent the rules hold: SHA-256 hashes of its keys, the tools it may use (patterns like `notes_*`), and its calls per minute. In Step 3 they lived in `policy.yaml`; since Step 6 they live in Postgres (see below). A request goes through four checks, in this order:
 
 1. **Key.** A small piece of code in front of the MCP server reads `Authorization: Bearer <key>` on every HTTP request. It hashes the key and compares the hash to each agent's with a comparison that takes the same time whether or not the first characters match. No key or a wrong key gets `401` before MCP ever sees the request. The MCP SDK has its own bearer token support, but it is built for OAuth and needs an OAuth server address (`issuer_url`). OAuth is a stretch goal in the PRD, so we check keys ourselves.
 2. **Rate limit.** Each agent has a token bucket in the gateway's memory: it holds up to `calls_per_minute` tokens and refills at that rate. Every tool call takes a token, **including calls that end up blocked**, so an agent can't guess hidden tool names without limit. An empty bucket gets "rate limit reached ... slow down".
@@ -57,13 +57,14 @@ The rules live in `policy.yaml`. For each agent: a SHA-256 hash of its key, the 
 
 **Audit log.** One Postgres row per tool call and per refused request: time, agent, method, tool, outcome (`allowed`, `blocked` or `error`), reason, duration, and the size of the inputs in bytes. The inputs themselves are never stored, because they can hold private data. Error reasons from tool servers are cut to 200 characters, because they can echo parts of the inputs. `tools/list` requests are not audited, because they don't call any tool.
 
-**Why plain SHA-256 for keys:** slow password hashes such as bcrypt exist to stop guessing of short passwords that people choose. Our keys are 256-bit random strings from `make_key.py`, which can't be guessed, so a fast hash is enough and keeps each request fast.
+**Why plain SHA-256 for keys:** slow password hashes such as bcrypt exist to stop guessing of short passwords that people choose. Our keys are 256-bit random strings (made by admin-api with Java's `SecureRandom`), which can't be guessed, so a fast hash is enough and keeps each request fast.
 
 **Known gaps (accepted for now):**
 - Requests with a wrong key aren't rate limited, because there's no agent to count them against. Each one also writes an audit row, so a flood of bad requests can grow the audit log. Guessing a key is not practical, but the flood is. Revisit with Kubernetes ingress limits (Step 8).
 - The rate limit lives in one gateway's memory. It resets on restart, and two gateway copies each keep their own count. The PRD fixes this in Step 11.
 - If writing an audit row fails, the gateway logs the error and still returns the call's result. The call has already happened by then, so failing it would not undo it. A broken audit log at startup stops the gateway with a clear error.
 - The audit log grows without limit. Step 12 puts a queue in front of it.
+- Changing an agent's rate limit keeps the tokens it has saved, up to the new limit. Lowering a limit takes effect at once; raising it lets the bucket fill at the new rate rather than filling it at once.
 - Every tool call waits for its audit row. If Postgres is down, each call waits up to 2 seconds for the write to give up, then still returns its result.
 
 ## tickets-server, the Java tool server (Step 4)
@@ -95,12 +96,40 @@ The gateway will check who may call what, but each tool server still refuses uns
 ## Containers and Postgres (Step 5)
 
 - **Images.** One Dockerfile per service, each in two stages: the first installs libraries or builds the jar, the second gets only the finished result and the service's own files. Python services run on `python:3.14.11-slim-trixie`, tickets-server builds on `eclipse-temurin:25.0.5.1_2-jdk` and runs on `25.0.5.1_2-jre-alpine`. Every base image is pinned by tag and digest. Each service runs as user 10001, not root.
-- **Compose.** `docker-compose.yml` runs the four services plus `postgres:18.7` and `redis:8.8.6`. Only the gateway (8000) and Postgres (5432, for tests and psql) are reachable from the computer, and only on 127.0.0.1. The tool servers are reachable only by the gateway. Our four containers can't write to their own files, have no Linux capabilities, and can't gain more rights.
+- **Compose.** `docker-compose.yml` runs the four services plus `postgres:18.7` and `redis:8.8.6`. Only the gateway (8000), admin-api (8090, since Step 6) and Postgres (5432, for tests and psql) are reachable from the computer, and only on 127.0.0.1. The tool servers are reachable only by the gateway. Our four containers can't write to their own files, have no Linux capabilities, and can't gain more rights.
 - **Settings.** Every address and password comes from environment variables; passwords live only in `.env`. Inside Compose the gateway reads `toolgate.compose.yaml`, which names the servers by their Compose names (`http://notes:8001/mcp`).
 - **Host check.** A server inside a container must listen on `0.0.0.0`, and the Python MCP SDK turns its `Host` header check off completely for that address. We always pass the check's settings ourselves (`common/http_settings.py`), with the service's own Compose name added through `ALLOWED_HOSTS`.
 - **Health.** `/healthz` on the Python services and `/actuator/health` on tickets-server say only that the process is up. They don't check Postgres or the tool servers, because Kubernetes restarts a service whose check fails, and restarting it can't fix something else that is down.
-- **Postgres setup.** `db/init.sh` runs once, when the Postgres volume is empty: it makes the `toolgate_gateway` and `sql_reader` roles and loads `db/shop.sql` and `db/audit.sql`. `servers/sql/seed_db.py` writes `db/shop.sql` from the same fixed random seed as before, so the rows didn't change. The tests build fresh databases from the same SQL files.
+- **Postgres setup.** `db/init.sh` runs once, when the Postgres volume is empty: it makes the `toolgate_gateway`, `sql_reader` and (since Step 6) `toolgate_admin` roles and loads `db/shop.sql` and `db/toolgate.sql` (called `audit.sql` in Step 5). `servers/sql/seed_db.py` writes `db/shop.sql` from the same fixed random seed as before, so the rows didn't change. The tests build fresh databases from the same SQL files.
 - **Maven in Docker.** The JDK image has no `unzip`, so the Maven Wrapper downloads the `.tar.gz` but still checks it against the `.zip` checksum, and always fails. The Dockerfile downloads Maven 3.10.3 itself with `ADD --checksum` instead.
+
+## The admin API (Step 6)
+
+admin-api is a Spring Boot 4.2 service on port 8090 with Spring Web, Spring Data JPA, Flyway, Bean Validation and Actuator. It is the only way to change the agent rules.
+
+| Request | What it does | Errors |
+|---|---|---|
+| `POST /agents` `{"name", "calls_per_minute"}` | Adds an agent with no tools and no keys. `201`. | `400` bad input, `409` name taken |
+| `GET /agents` | Lists agents with their tools and keys (id, on or off, times). Never shows a key or its hash. | |
+| `PUT /agents/{name}/tools` `{"tools": [...]}` | Replaces the agent's tool patterns. | `400`, `404` |
+| `PUT /agents/{name}/rate-limit` `{"calls_per_minute"}` | Sets calls per minute, 1 to 100000. | `400`, `404` |
+| `POST /agents/{name}/keys` | Makes a key with `SecureRandom`, stores its SHA-256 hash, and shows the key once. `201`. | `404` |
+| `DELETE /keys/{id}` | Turns the key off. | `400`, `404` |
+
+- **Tables.** Flyway makes four tables in their own `admin` schema of the `toolgate` database: `agents`, `agent_keys` (hash, made, turned off), `agent_tools` and `admin_log`. The migration file also holds the rules as Postgres `CHECK`s, so a bad name, hash, pattern or limit can't get in even past the API. Hibernate only checks that the Java classes match the tables (`ddl-auto=validate`); it never changes them.
+- **Who may do what.** admin-api logs in as `toolgate_admin`, which owns the `admin` schema and nothing else: it can't read the audit log or the shop data. The gateway's user gets read only rights on every table in that schema, through default privileges set in `db/toolgate.sql`, so a later migration's tables are readable too.
+- **The admin token.** Every request needs `Authorization: Bearer <ADMIN_TOKEN>`, checked by a servlet filter with a constant time comparison. admin-api refuses to start with no token or one shorter than 32 characters. Only `GET /actuator/health` works without it, matched on the exact path so tricks like `/actuator/health/../../agents` still need the token (tested against the real Tomcat with `curl --path-as-is`).
+- **`DELETE` turns a key off instead of erasing it.** A change from the PRD, agreed before building: the row keeps when the key was made and when it was turned off, which is the history an audit needs.
+- **`admin_log`.** Each change and its log row are saved in one transaction, so neither can exist without the other. Failed requests, and requests that set a value to what it already is, change nothing and log nothing. A key appears in the log only by its id.
+- **Strict input.** JSON is read strictly: `1.5`, `"5"`, a field sent twice, an unknown field and anything after the JSON object are all refused with `400`. Jackson's defaults would have stored `1`, `5`, the second value, and silently ignored the rest (found in the bug hunt). Bodies over 64 KB are refused.
+- **Postgres down.** admin-api answers `503` within about 3 seconds (the connection pool's wait, down from its default 30), and its health check stays `UP`, like the other services' (both found in the bug hunt).
+- **Starting data.** `policy.yaml` now holds only the starting agents' names, tools and limits. `scripts/seed_agents.py` creates them through the API and asks it for a key for each agent that has none, printing the keys once. It can't bring over old keys, because the API only hands out keys it makes itself; an endpoint that accepted a ready-made hash would be one more way in.
+
+### How the gateway gets the rules
+
+The gateway reads `admin.agents`, the keys that are on, and `admin.agent_tools` in one read only transaction, so it never sees half of a change. A background thread repeats this every 10 seconds (`TOOLGATE_RULES_REFRESH_SECONDS`, 1 to 300), on a fixed schedule measured from the start of each read. Each request uses whichever set of rules is current; swapping in a new set is one assignment, so a request never sees a mix. If a read fails, the gateway keeps the last rules and logs a warning. At startup it must load the rules once, or it stops with one clear line.
+
+When a rate limit changes, the agent's bucket switches to the new limit: time before the change refills at the old rate, saved tokens above the new limit are dropped.
 
 ## Tradeoffs
 
@@ -109,6 +138,8 @@ The gateway will check who may call what, but each tool server still refuses uns
 **2. Tool servers stay separate from the gateway.** Each tool server is its own program, and only the gateway talks to them. A slow or crashing tool server can't take down the gateway or the other servers, each can be scaled and deployed on its own, and adding one is a settings change. The cost is an extra network hop on every call, and one more program to run per tool server. The PRD sets a target of under 20 ms added per call at p99; it gets measured in Step 11.
 
 **3. Tests need a running Postgres.** The tests use the same Postgres as the real system, so they can't pass with SQLite while the real thing breaks, and the read only rules are tested against Postgres itself. The cost: `docker compose up -d postgres` before `pytest`, and CI will need a Postgres service (Step 7).
+
+**4. Rules are read every 10 seconds, not on every call.** Reading them on a timer keeps the database out of every tool call: no extra query per call, and a slow or restarting Postgres doesn't slow calls or lock agents out. The cost: a change takes up to 10 seconds to reach the gateway, so a key you turn off keeps working for up to 10 seconds (in six timed tries it was refused after 1.8 to 6.5 seconds), and a new key works only after the next read. The PRD said 30 seconds; we chose 10 to shorten that window, at the cost of one small set of queries every 10 seconds per gateway. Reading on every call would close the window completely but put Postgres in the path of every request.
 
 ## Decisions log
 
@@ -127,3 +158,8 @@ The gateway will check who may call what, but each tool server still refuses uns
 - **Step 5:** Colima instead of Docker Desktop to run Docker on the Mac: free, open source and lighter on disk.
 - **Step 5:** sql-server opens a new Postgres connection for each call; the gateway keeps a small pool for audit writes and tests each connection before use (bug found in the Step 5 bug hunt).
 - **Step 5:** Runtime and test libraries are split (`requirements.txt` and `requirements-dev.txt`), so the images don't carry pytest.
+- **Step 6:** The gateway refreshes the rules every 10 seconds, not the PRD's 30 (Amos's choice), so a turned off key stops working sooner.
+- **Step 6:** `DELETE /keys/{id}` turns a key off and keeps its row, instead of deleting it.
+- **Step 6:** The setup script makes new keys rather than importing old hashes; `policy.yaml` no longer holds hashes.
+- **Step 6:** The agent tables live in an `admin` schema owned by admin-api's own database user, so Flyway never touches the audit log and the gateway can only read the rules.
+- **Step 6:** No Spring Security: one admin token checked by a small filter is all the PRD asks for, and is easier to read and test.
