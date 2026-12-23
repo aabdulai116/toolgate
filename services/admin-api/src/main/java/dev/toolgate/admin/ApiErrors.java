@@ -16,6 +16,8 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 
 import dev.toolgate.admin.ApiModels.ErrorView;
+import tools.jackson.core.exc.StreamConstraintsException;
+import tools.jackson.databind.exc.UnrecognizedPropertyException;
 
 /** Turns errors into short JSON answers with the right status code. */
 @RestControllerAdvice
@@ -62,6 +64,13 @@ public class ApiErrors {
 
 	@ExceptionHandler(HttpMessageNotReadableException.class)
 	ResponseEntity<ErrorView> unreadable(HttpMessageNotReadableException error) {
+		Throwable cause = error.getMostSpecificCause();
+		if (cause instanceof UnrecognizedPropertyException unknown) {
+			return answer(HttpStatus.BAD_REQUEST, "unknown field '" + unknown.getPropertyName() + "'");
+		}
+		if (cause instanceof StreamConstraintsException) {
+			return answer(HttpStatus.BAD_REQUEST, "the request body is too large");
+		}
 		return answer(HttpStatus.BAD_REQUEST, "the request body must be a JSON object with the right field types");
 	}
 

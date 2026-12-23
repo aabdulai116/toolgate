@@ -221,7 +221,15 @@ class AgentApiTest {
 	void hugeBodiesAreRefused() throws Exception {
 		String padding = "x".repeat(100_000);
 		String body = "{\"name\": \"reader\", \"calls_per_minute\": 5, \"pad\": \"" + padding + "\"}";
-		mvc.perform(json(post("/agents"), body)).andExpect(status().isBadRequest());
+		mvc.perform(json(post("/agents"), body))
+				.andExpect(status().isBadRequest())
+				.andExpect(jsonPath("$.error").value("the request body is too large"));
+	}
+
+	@Test
+	void anUnknownFieldIsNamedInTheError() throws Exception {
+		mvc.perform(json(post("/agents"), "{\"name\": \"reader\", \"calls_per_minute\": 5, \"tools\": [\"*\"]}"))
+				.andExpect(jsonPath("$.error").value("unknown field 'tools'"));
 	}
 
 	@Test
