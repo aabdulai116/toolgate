@@ -1,0 +1,89 @@
+package dev.toolgate.admin;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.validation.FieldError;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+
+import dev.toolgate.admin.ApiModels.ErrorView;
+
+/** Turns errors into short JSON answers with the right status code. */
+@RestControllerAdvice
+public class ApiErrors {
+
+	public static class NotFoundException extends RuntimeException {
+		public NotFoundException(String message) {
+			super(message);
+		}
+	}
+
+	public static class ConflictException extends RuntimeException {
+		public ConflictException(String message) {
+			super(message);
+		}
+	}
+
+	@ExceptionHandler(NotFoundException.class)
+	ResponseEntity<ErrorView> notFound(NotFoundException error) {
+		return answer(HttpStatus.NOT_FOUND, error.getMessage());
+	}
+
+	@ExceptionHandler(ConflictException.class)
+	ResponseEntity<ErrorView> conflict(ConflictException error) {
+		return answer(HttpStatus.CONFLICT, error.getMessage());
+	}
+
+	// Two requests creating the same name at once both pass the "already
+	// exists" check; the database's UNIQUE rule stops the second one here.
+	@ExceptionHandler(DataIntegrityViolationException.class)
+	ResponseEntity<ErrorView> databaseRefused(DataIntegrityViolationException error) {
+		return answer(HttpStatus.CONFLICT, "the database refused the change because it conflicts with existing data, for example a name that is already taken");
+	}
+
+	@ExceptionHandler(MethodArgumentNotValidException.class)
+	ResponseEntity<ErrorView> invalid(MethodArgumentNotValidException error) {
+		List<String> problems = new ArrayList<>();
+		for (FieldError fieldError : error.getBindingResult().getFieldErrors()) {
+			problems.add(snakeCase(fieldError.getField()) + " " + fieldError.getDefaultMessage());
+		}
+		problems.sort(null);
+		return answer(HttpStatus.BAD_REQUEST, String.join("; ", problems));
+	}
+
+	@ExceptionHandler(HttpMessageNotReadableException.class)
+	ResponseEntity<ErrorView> unreadable(HttpMessageNotReadableException error) {
+		return answer(HttpStatus.BAD_REQUEST, "the request body must be a JSON object with the right field types");
+	}
+
+	@ExceptionHandler(MethodArgumentTypeMismatchException.class)
+	ResponseEntity<ErrorView> wrongType(MethodArgumentTypeMismatchException error) {
+		return answer(HttpStatus.BAD_REQUEST, error.getName() + " must be a whole number");
+	}
+
+	private static ResponseEntity<ErrorView> answer(HttpStatus status, String message) {
+		return ResponseEntity.status(status).body(new ErrorView(message));
+	}
+
+	// Validation reports Java names like callsPerMinute; the API's JSON says calls_per_minute.
+	static String snakeCase(String javaName) {
+		StringBuilder result = new StringBuilder();
+		for (char letter : javaName.toCharArray()) {
+			if (Character.isUpperCase(letter)) {
+				result.append('_');
+				result.append(Character.toLowerCase(letter));
+			}
+			else {
+				result.append(letter);
+			}
+		}
+		return result.toString();
+	}
+}
