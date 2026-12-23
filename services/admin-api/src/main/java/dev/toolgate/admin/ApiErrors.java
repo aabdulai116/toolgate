@@ -7,6 +7,8 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -66,6 +68,16 @@ public class ApiErrors {
 	@ExceptionHandler(MethodArgumentTypeMismatchException.class)
 	ResponseEntity<ErrorView> wrongType(MethodArgumentTypeMismatchException error) {
 		return answer(HttpStatus.BAD_REQUEST, error.getName() + " must be a whole number");
+	}
+
+	@ExceptionHandler(HttpMediaTypeNotSupportedException.class)
+	ResponseEntity<ErrorView> notJson(HttpMediaTypeNotSupportedException error) {
+		return answer(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "send the body as JSON, with Content-Type: application/json");
+	}
+
+	@ExceptionHandler(HttpRequestMethodNotSupportedException.class)
+	ResponseEntity<ErrorView> wrongMethod(HttpRequestMethodNotSupportedException error) {
+		return answer(HttpStatus.METHOD_NOT_ALLOWED, error.getMethod() + " is not allowed here");
 	}
 
 	private static ResponseEntity<ErrorView> answer(HttpStatus status, String message) {

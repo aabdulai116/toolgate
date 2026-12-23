@@ -196,6 +196,44 @@ class AgentApiTest {
 		}
 	}
 
+	@Test
+	void jsonThatWouldBeReadLooselyIsRefused() throws Exception {
+		String[] bodies = {
+				// 1.5 would be cut to 1 without a word.
+				"{\"name\": \"reader\", \"calls_per_minute\": 1.5}",
+				// Text that looks like a number.
+				"{\"name\": \"reader\", \"calls_per_minute\": \"5\"}",
+				// Which name was meant?
+				"{\"name\": \"reader\", \"name\": \"other\", \"calls_per_minute\": 5}",
+				// tools isn't set here; ignoring it would let the admin think it was.
+				"{\"name\": \"reader\", \"calls_per_minute\": 5, \"tools\": [\"*\"]}",
+				"{\"name\": \"reader\", \"calls_per_minuet\": 5}",
+				// A second JSON value after the first.
+				"{\"name\": \"reader\", \"calls_per_minute\": 5} {\"name\": \"other\"}",
+		};
+		for (String body : bodies) {
+			mvc.perform(json(post("/agents"), body)).andExpect(status().isBadRequest());
+		}
+		assertThat(jdbc.queryForObject("SELECT count(*) FROM admin.agents", Integer.class)).isZero();
+	}
+
+	@Test
+	void hugeBodiesAreRefused() throws Exception {
+		String padding = "x".repeat(100_000);
+		String body = "{\"name\": \"reader\", \"calls_per_minute\": 5, \"pad\": \"" + padding + "\"}";
+		mvc.perform(json(post("/agents"), body)).andExpect(status().isBadRequest());
+	}
+
+	@Test
+	void wrongContentTypeAndMethodAnswerInTheSameShape() throws Exception {
+		mvc.perform(withToken(post("/agents")).contentType(MediaType.TEXT_PLAIN).content("{}"))
+				.andExpect(status().isUnsupportedMediaType())
+				.andExpect(jsonPath("$.error").value("send the body as JSON, with Content-Type: application/json"));
+		mvc.perform(withToken(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch("/agents")))
+				.andExpect(status().isMethodNotAllowed())
+				.andExpect(jsonPath("$.error").value("PATCH is not allowed here"));
+	}
+
 	// --- PUT /agents/{name}/tools ---
 
 	@Test
