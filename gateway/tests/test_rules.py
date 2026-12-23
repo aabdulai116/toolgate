@@ -183,3 +183,26 @@ async def test_turned_off_key_is_refused_after_the_next_refresh(audit_database_u
         assert await call_through_middleware(middleware, READER_KEY) == 401
     finally:
         await audit_log.close()
+
+
+def test_refreshes_start_on_a_fixed_schedule_even_when_reads_are_slow(monkeypatch):
+    # Each read takes 0.3 s here. Waiting the full interval after each read
+    # would start them 0.5 + 0.3 = 0.8 s apart; on a fixed schedule they start
+    # 0.5 s apart, so a change is never seen later than one interval.
+    store = RulesStore("unused", refresh_seconds=0.5)
+    starts = []
+
+    def slow_refresh():
+        starts.append(time.monotonic())
+        time.sleep(0.3)
+
+    monkeypatch.setattr(store, "refresh_once", slow_refresh)
+    store.start()
+    time.sleep(2.0)
+    store.stop()
+    gaps = []
+    for index in range(1, len(starts)):
+        gaps.append(starts[index] - starts[index - 1])
+    assert len(gaps) >= 2
+    for gap in gaps:
+        assert gap < 0.6

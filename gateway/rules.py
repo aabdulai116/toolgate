@@ -8,6 +8,7 @@ as a key that was turned off, takes effect up to one refresh later.
 
 import logging
 import threading
+import time
 
 import psycopg
 from psycopg import IsolationLevel
@@ -133,6 +134,19 @@ class RulesStore:
             self._thread.join(timeout=5)
 
     def _run(self) -> None:
-        # wait() returns True once stop() is called, which ends the loop.
-        while not self._stop.wait(self.refresh_seconds):
+        # Each read starts refresh_seconds after the previous one started, not
+        # after it finished, so a slow read doesn't push every later one back
+        # and a change is picked up within one interval (plus one read).
+        next_start = time.monotonic() + self.refresh_seconds
+        while True:
+            wait_seconds = max(0.0, next_start - time.monotonic())
+            # wait() returns True once stop() is called, which ends the loop.
+            if self._stop.wait(wait_seconds):
+                return
             self.refresh_once()
+            next_start = next_start + self.refresh_seconds
+            # If a read took longer than a whole interval, start the next one
+            # now instead of running several in a row to catch up.
+            now = time.monotonic()
+            if next_start < now:
+                next_start = now
