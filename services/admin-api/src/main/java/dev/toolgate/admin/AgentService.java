@@ -61,6 +61,10 @@ public class AgentService {
 		Agent agent = findAgent(name);
 		// A set drops repeated patterns and keeps them sorted.
 		TreeSet<String> newTools = new TreeSet<>(tools);
+		// Setting the same tools again is not a change, so it isn't logged.
+		if (newTools.equals(agent.getTools())) {
+			return AgentView.of(agent);
+		}
 		String before = String.join(",", agent.getTools());
 		agent.replaceTools(newTools);
 		String after = String.join(",", newTools);
@@ -72,6 +76,9 @@ public class AgentService {
 	public AgentView setRateLimit(String name, int callsPerMinute) {
 		Agent agent = findAgent(name);
 		int before = agent.getCallsPerMinute();
+		if (before == callsPerMinute) {
+			return AgentView.of(agent);
+		}
 		agent.setCallsPerMinute(callsPerMinute);
 		record("rate limit set", name, "calls_per_minute: " + before + " -> " + callsPerMinute);
 		return AgentView.of(agent);

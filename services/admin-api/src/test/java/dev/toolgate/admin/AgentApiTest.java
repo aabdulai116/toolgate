@@ -404,6 +404,19 @@ class AgentApiTest {
 	}
 
 	@Test
+	void settingTheSameValueAgainChangesNothingAndIsNotLogged() throws Exception {
+		createAgent("reader", 30);
+		mvc.perform(json(put("/agents/reader/tools"), "{\"tools\": [\"notes_*\", \"sql_query\"]}"));
+		// The same tools in another order, with a repeat, and the same limit.
+		mvc.perform(json(put("/agents/reader/tools"), "{\"tools\": [\"sql_query\", \"notes_*\", \"notes_*\"]}"))
+				.andExpect(status().isOk());
+		mvc.perform(json(put("/agents/reader/rate-limit"), "{\"calls_per_minute\": 30}"))
+				.andExpect(status().isOk());
+
+		assertThat(adminLog()).extracting(row -> row.get("action")).containsExactly("agent created", "tools set");
+	}
+
+	@Test
 	void theKeyNeverReachesTheLog() throws Exception {
 		createAgent("reader", 30);
 		MvcResult result = mvc.perform(withToken(post("/agents/reader/keys"))).andReturn();
