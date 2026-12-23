@@ -1,7 +1,7 @@
 """The audit log: one Postgres row for every tool call and every refused request.
 
 Tool inputs are never stored, because they can hold private data. Only their
-size in bytes is kept. The table is made by db/audit.sql.
+size in bytes is kept. The table is made by db/toolgate.sql.
 """
 
 from dataclasses import dataclass

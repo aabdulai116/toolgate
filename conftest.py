@@ -109,7 +109,7 @@ def sql_server_on_test_shop(shop_database_url, monkeypatch):
 
 @pytest.fixture(scope="session")
 def audit_database(make_test_database) -> str:
-    return make_test_database("audit.sql")
+    return make_test_database("toolgate.sql")
 
 
 @pytest.fixture
