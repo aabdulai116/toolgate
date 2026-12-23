@@ -3,10 +3,14 @@ package dev.toolgate.admin;
 import java.util.ArrayList;
 import java.util.List;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.transaction.TransactionException;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.validation.FieldError;
@@ -22,6 +26,8 @@ import tools.jackson.databind.exc.UnrecognizedPropertyException;
 /** Turns errors into short JSON answers with the right status code. */
 @RestControllerAdvice
 public class ApiErrors {
+
+	private static final Logger logger = LoggerFactory.getLogger(ApiErrors.class);
 
 	public static class NotFoundException extends RuntimeException {
 		public NotFoundException(String message) {
@@ -50,6 +56,15 @@ public class ApiErrors {
 	@ExceptionHandler(DataIntegrityViolationException.class)
 	ResponseEntity<ErrorView> databaseRefused(DataIntegrityViolationException error) {
 		return answer(HttpStatus.CONFLICT, "the database refused the change because it conflicts with existing data, for example a name that is already taken");
+	}
+
+	// Any other database failure, most often Postgres being down or
+	// restarting. Logged in full, so a real bug still shows in the logs, but
+	// the caller only learns to try again.
+	@ExceptionHandler({ DataAccessException.class, TransactionException.class })
+	ResponseEntity<ErrorView> databaseUnavailable(RuntimeException error) {
+		logger.error("database error", error);
+		return answer(HttpStatus.SERVICE_UNAVAILABLE, "the database is unavailable right now; try again shortly");
 	}
 
 	@ExceptionHandler(MethodArgumentNotValidException.class)
