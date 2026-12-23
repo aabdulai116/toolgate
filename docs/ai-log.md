@@ -122,11 +122,13 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
   - **admin-api stored something other than what was sent.** By default Jackson stored `1.5` as `1` and `"5"` as `5`, kept the second of two `name` fields, and silently ignored unknown fields such as `tools` sent to `POST /agents`. Now all are refused with `400`, and bodies over 64 KB too.
   - **admin-api with Postgres down** answered `500` after up to 30 seconds, and its health check went `DOWN`, which in Kubernetes would restart it again and again. Now it answers `503` within about 3 seconds and health stays `UP`. Putting each old setting back made the test fail (30.05 seconds; `503` from health).
   - **The refresh drifted.** Waiting 10 seconds after each read finished, instead of starting reads 10 seconds apart, pushed each read later by the time the last one took.
+  - **`admin_log` filled with changes that changed nothing**, like "calls_per_minute: 30 -> 30", every time the setup script ran. Found in the fresh clone run. Setting a value to what it already is now changes and logs nothing.
 
 **How we checked:**
-- 40 admin-api tests (MockMvc tests for every address and error, repository tests and a database-down test, all on a real Postgres through Testcontainers), 20 tickets-server tests, and 217 Python tests, including new tests for reading the rules from Postgres, the refresh, rate limit changes and the setup script.
+- 41 admin-api tests (MockMvc tests for every address and error, repository tests and a database-down test, all on a real Postgres through Testcontainers), 20 tickets-server tests, and 217 Python tests, including new tests for reading the rules from Postgres, the refresh, rate limit changes and the setup script.
 - Over real HTTP: path tricks around the health check (`--path-as-is`, encoded dots, `;`), wrong or missing tokens, odd bodies, and 20 creates of the same name at once (one `201`, nineteen `409`, one row).
 - Checked that each database user reaches only its own data: the gateway can't change the rules, admin-api's user can't read the audit log or the shop data.
 - Restarted Postgres under the running system: the gateway kept its rules and kept serving, and both services recovered by themselves.
 - Turned keys off at random moments: refused after 1.8 to 6.5 seconds, never more than 10.
 - Done check with curl and the admin token only: created an agent allowed `notes_*`, got its key, `notes_search` worked through the gateway, `sql_query` was "not permitted", the key was refused 4.68 seconds after turning it off and on every call after that, and `admin_log` showed all four changes. Passed.
+- Fresh clone of the branch, following the README word for word: all seven containers healthy, the setup script made two keys (and none on a second run), the demos and every admin-api `curl` in the README worked, and all tests passed.
