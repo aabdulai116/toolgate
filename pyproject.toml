@@ -13,3 +13,12 @@ ignore = ["SIM117", "SIM113", "PLR1730"]
 pythonpath = ["common", "servers/notes", "servers/sql", "gateway", "scripts"]
 testpaths = ["common", "servers", "gateway", "scripts"]
 
+[tool.coverage.run]
+# Count only the real code, and every file of it, including files no test
+# imports (they show up as 0%). Tests themselves aren't counted.
+source = ["common", "gateway", "servers", "scripts"]
+omit = ["*/tests/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true

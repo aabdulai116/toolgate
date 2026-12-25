@@ -18,3 +18,6 @@ servers/sql/sample.db
 # Written by the gateway
 gateway/audit.db
 gateway/audit.db-*
+
+# Coverage data from pytest-cov
+.coverage
