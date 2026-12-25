@@ -18,21 +18,20 @@ from typing import Any
 import anyio
 import mcp_types as types
 import uvicorn
+from audit_log import ALLOWED, BLOCKED, ERROR, AuditEntry, AuditLog, AuditLogError, check_connection
+from auth import AgentKeyMiddleware, agent_from_scope, input_size
+from gateway_config import ConfigError, GatewayConfig, UpstreamServer, load_config
+from http_settings import listen_host, transport_security
 from mcp import Client
 from mcp.server.context import ServerRequestContext
 from mcp.server.lowlevel.server import Server
 from mcp.shared.exceptions import MCPError
-from starlette.requests import Request
-from starlette.responses import JSONResponse
-from starlette import routing
-
-from audit_log import ALLOWED, BLOCKED, ERROR, AuditEntry, AuditLog, AuditLogError, check_connection
-from auth import AgentKeyMiddleware, agent_from_scope, input_size
-from gateway_config import ConfigError, GatewayConfig, UpstreamServer, load_config
 from policy import AgentPolicy, Policy
-from http_settings import listen_host, transport_security
 from rate_limit import RateLimiter
 from rules import RulesError, RulesStore, refresh_seconds_from_setting
+from starlette import routing
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 # The gateway talks to tool servers in the stateless MCP version, so each
 # forwarded call stands on its own and no session has to be kept alive.
@@ -144,7 +143,9 @@ class Gateway:
         except TimeoutError:
             logger.warning("%s did not list its tools within %gs", server.name, self.config.list_timeout_seconds)
             return
-        except Exception as error:
+        # Any failure of one tool server, of any kind, must not stop the
+        # gateway or the other servers; it is logged and that server skipped.
+        except Exception as error:  # noqa: BLE001
             logger.warning("could not list tools from %s: %r", server.name, error)
             return
         self.tools_by_server[server.name] = tools
@@ -223,7 +224,9 @@ class Gateway:
             logger.warning("%s rejected %s: %r", server_name, route.tool_name, error)
             message = f"the {server_name} server rejected the call: {error}"
             return ForwardResult(error_result(message), "rejected by tool server")
-        except Exception as error:
+        # Same reason: a broken tool server becomes an error answer for this
+        # one call, never a crash of the gateway.
+        except Exception as error:  # noqa: BLE001
             logger.warning("could not reach %s for %s: %r", server_name, route.tool_name, error)
             message = f"the {server_name} server is unavailable right now"
             return ForwardResult(error_result(message), "tool server unavailable")

@@ -1,6 +1,5 @@
 import psycopg
 import pytest
-
 from audit_log import ALLOWED, AuditEntry, AuditLog
 
 pytestmark = pytest.mark.anyio

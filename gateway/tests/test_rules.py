@@ -4,7 +4,6 @@ import time
 
 import psycopg
 import pytest
-
 from audit_log import AuditLog
 from auth import AgentKeyMiddleware
 from policy import hash_key

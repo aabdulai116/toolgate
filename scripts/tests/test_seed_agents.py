@@ -6,7 +6,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-
 from seed_agents import (
     DEFAULT_POLICY_PATH,
     AdminClient,
@@ -214,6 +213,8 @@ def run_script(env, args=()):
         capture_output=True,
         text=True,
         timeout=30,
+        # The tests check the exit code themselves.
+        check=False,
     )
 
 

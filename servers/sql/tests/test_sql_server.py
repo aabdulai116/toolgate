@@ -2,13 +2,13 @@ import os
 
 import psycopg
 import pytest
-from mcp import Client
-from mcp.server.mcpserver.exceptions import ToolError
-
 import seed_db
 import sql_server
-from conftest import postgres_conninfo
+from mcp import Client
+from mcp.server.mcpserver.exceptions import ToolError
 from sql_server import list_tables, mcp, query
+
+from conftest import postgres_conninfo
 
 
 @pytest.fixture(scope="module")

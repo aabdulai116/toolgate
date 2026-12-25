@@ -1,8 +1,7 @@
+import notes_server
 import pytest
 from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
-
-import notes_server
 from notes_server import mcp, read, search
 
 

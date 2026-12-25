@@ -4,15 +4,14 @@ permissions, rate limits and the audit log."""
 from contextlib import asynccontextmanager
 
 import httpx2
-import pytest
-from mcp import Client
-from mcp.client.streamable_http import streamable_http_client
-
 import notes_server
+import pytest
 import sql_server
 from audit_log import AuditLog
 from gateway_config import GatewayConfig, UpstreamServer
 from gateway_server import Gateway, Guard, build_app
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
 from policy import AgentPolicy, Policy, hash_key
 from rate_limit import RateLimiter
 

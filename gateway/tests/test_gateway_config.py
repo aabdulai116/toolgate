@@ -1,7 +1,6 @@
 from pathlib import Path
 
 import pytest
-
 from gateway_config import ConfigError, load_config, parse_config
 
 REPO_ROOT = Path(__file__).parents[2]
