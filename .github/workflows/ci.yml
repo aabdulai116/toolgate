@@ -1,0 +1,184 @@
+# Tests every pull request and every push to main. When the tests pass, builds
+# an image for each service and scans it. On main it also publishes the images
+# to ghcr.io, each tagged with the commit it was built from.
+#
+# Every action is pinned to a full commit SHA, with its version in a comment.
+# A tag like v4 can be moved to other code by whoever controls the action's
+# repo; a SHA can't. (In March 2026 attackers moved almost all of the
+# trivy-action tags to code that stole secrets.)
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# The default token may only read the repo. The images job asks for more.
+permissions:
+  contents: read
+
+# A newer push to the same pull request cancels the older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  python:
+    name: Python (ruff, pytest, coverage)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Don't leave the token in .git/config for later steps to find.
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          # The same Python as the images.
+          python-version: "3.14.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint with ruff
+        run: ruff check .
+
+      # The tests use the same Postgres, built by the same db/init.sh, as
+      # docker-compose.yml. The passwords exist only for this run.
+      - name: Make a .env for this run
+        run: |
+          python - <<'EOF'
+          import secrets
+          from pathlib import Path
+          lines = [f"ADMIN_TOKEN={secrets.token_hex(32)}"]
+          for name in ["POSTGRES_PASSWORD", "GATEWAY_DB_PASSWORD", "SQL_READER_DB_PASSWORD", "ADMIN_DB_PASSWORD"]:
+              lines.append(f"{name}={secrets.token_hex(24)}")
+          Path(".env").write_text("\n".join(lines) + "\n")
+          EOF
+
+      - name: Start Postgres
+        run: docker compose up -d --wait postgres
+
+      - name: Test with coverage
+        run: python -m pytest -q --cov --cov-report=term --cov-fail-under=80
+
+  java:
+    name: Java ${{ matrix.project }} (mvn verify, JaCoCo)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [servers/tickets, services/admin-api]
+    defaults:
+      run:
+        working-directory: ${{ matrix.project }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25.0.5"
+          cache: maven
+          cache-dependency-path: ${{ matrix.project }}/pom.xml
+
+      # Compiles, runs the JUnit tests (admin-api's start a Postgres with
+      # Testcontainers, which works on this runner as is) and fails under
+      # 80% line coverage.
+      - name: Build and test
+        run: ./mvnw -B verify
+
+  images:
+    name: Image ${{ matrix.service }}
+    needs: [python, java]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # Only used to publish, which happens only on pushes to main.
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: gateway
+            context: .
+            dockerfile: gateway/Dockerfile
+          - service: notes-server
+            context: .
+            dockerfile: servers/notes/Dockerfile
+          - service: sql-server
+            context: .
+            dockerfile: servers/sql/Dockerfile
+          - service: tickets-server
+            context: servers/tickets
+            dockerfile: servers/tickets/Dockerfile
+          - service: admin-api
+            context: services/admin-api
+            dockerfile: services/admin-api/Dockerfile
+    env:
+      # ghcr.io needs a lowercase name; this account's name already is.
+      IMAGE: ghcr.io/${{ github.repository_owner }}/toolgate-${{ matrix.service }}:${{ github.sha }}
+      PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Build into the runner's Docker first, so the image is scanned before
+      # anything is published.
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}
+          # Links the package to this repo on GitHub, and records the commit.
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      # Fails on a critical hole that has a fix. Critical holes with no fix
+      # yet are listed but don't fail the build, since no change of ours
+      # could fix them (see docs/design.md).
+      - name: Scan with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          image-ref: ${{ env.IMAGE }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: List unfixed critical holes (for information)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          image-ref: ${{ env.IMAGE }}
+          severity: CRITICAL
+          exit-code: "0"
+          skip-setup-trivy: true
+
+      - name: Log in to ghcr.io
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish
+        if: env.PUBLISH == 'true'
+        run: docker push "$IMAGE"
