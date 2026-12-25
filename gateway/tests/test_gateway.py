@@ -2,13 +2,12 @@ import time
 
 import anyio
 import mcp_types as types
-import pytest
-from mcp import Client
-
 import notes_server
+import pytest
 import sql_server
 from gateway_config import GatewayConfig, UpstreamServer
 from gateway_server import Gateway
+from mcp import Client
 
 pytestmark = pytest.mark.anyio
 

@@ -1,7 +1,6 @@
 import httpx2
-import pytest
-
 import notes_server
+import pytest
 from http_settings import listen_host, transport_security
 
 pytestmark = pytest.mark.anyio

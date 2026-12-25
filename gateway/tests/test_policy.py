@@ -1,5 +1,4 @@
 import pytest
-
 from make_key import make_key
 from policy import AgentPolicy, Policy, hash_key
 

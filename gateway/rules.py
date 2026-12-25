@@ -11,9 +11,8 @@ import threading
 import time
 
 import psycopg
-from psycopg import IsolationLevel
-
 from policy import AgentPolicy, Policy
+from psycopg import IsolationLevel
 
 logger = logging.getLogger("toolgate.rules")
 

@@ -18,6 +18,8 @@ def run_gateway(env):
         capture_output=True,
         text=True,
         timeout=30,
+        # The tests check the exit code themselves.
+        check=False,
     )
 
 

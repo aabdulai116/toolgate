@@ -5,12 +5,11 @@ from pathlib import Path
 from typing import TypedDict
 
 import mcp_types
+from http_settings import listen_host, transport_security
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-
-from http_settings import listen_host, transport_security
 
 NOTES_DIR = Path(__file__).parent / "notes"
 MAX_QUERY_LENGTH = 200

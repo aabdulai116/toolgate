@@ -9,12 +9,11 @@ from typing import TypedDict
 
 import mcp_types
 import psycopg
+from http_settings import listen_host, transport_security
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-
-from http_settings import listen_host, transport_security
 
 # For example postgresql://sql_reader:<password>@127.0.0.1:5432/shop
 DATABASE_URL = os.environ.get("SQL_DATABASE_URL", "")

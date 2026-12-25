@@ -1,5 +1,24 @@
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+# Ruff's default rules, minus three that ask for shorter one-line forms
+# (merged with blocks, enumerate, max()). This project writes each step out
+# on its own line so the code is easy to follow.
+ignore = ["SIM117", "SIM113", "PLR1730"]
+
 [tool.pytest.ini_options]
 # Each server is a single module run as a script, so tests import it by
 # putting its folder on the path instead of packaging it.
 pythonpath = ["common", "servers/notes", "servers/sql", "gateway", "scripts"]
 testpaths = ["common", "servers", "gateway", "scripts"]
+
+[tool.coverage.run]
+# Count only the real code, and every file of it, including files no test
+# imports (they show up as 0%). Tests themselves aren't counted.
+source = ["common", "gateway", "servers", "scripts"]
+omit = ["*/tests/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
