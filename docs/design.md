@@ -1,6 +1,6 @@
 # ToolGate design
 
-Status: Step 6 of 12. Two Python tool servers, one Java tool server, the gateway and the Java admin API exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log to Postgres. It reads the agent rules from Postgres, where admin-api manages them. Sections marked *(planned)* describe parts that are not built yet.
+Status: Step 7 of 12. Two Python tool servers, one Java tool server, the gateway and the Java admin API exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log to Postgres. It reads the agent rules from Postgres, where admin-api manages them. GitHub Actions tests every change and publishes the images. Sections marked *(planned)* describe parts that are not built yet.
 
 ## Problem
 
@@ -131,6 +131,24 @@ The gateway reads `admin.agents`, the keys that are on, and `admin.agent_tools` 
 
 When a rate limit changes, the agent's bucket switches to the new limit: time before the change refills at the old rate, saved tokens above the new limit are dropped.
 
+## CI/CD (Step 7)
+
+One workflow, `.github/workflows/ci.yml`, with three jobs:
+
+- **python:** installs `requirements-dev.txt` on Python 3.14.11 (the same as the images), runs `ruff check`, starts the Compose Postgres with passwords made for that run, and runs pytest with `--cov-fail-under=80`.
+- **java:** for each Java project, `./mvnw verify` on Temurin 25.0.5: compiles, runs JUnit (Testcontainers starts its own Postgres), and JaCoCo fails the build under 80% line coverage.
+- **images:** runs only after both test jobs pass. For each of the five services: build, scan with Trivy, and on pushes to `main` publish to `ghcr.io/<owner>/toolgate-<service>:<commit SHA>`. Pull requests build and scan but never publish.
+
+Choices:
+
+- **Triggers.** Every pull request and every push to `main`, not every push to every branch: each change reaches `main` through a pull request (branch protection), so it is tested there, and again once merged. Testing every branch push too would run the same code twice.
+- **Pinned to full SHAs.** Every action, with its version in a comment. Trivy's own action tags were taken over in March 2026; a SHA can't be moved.
+- **Least privilege.** The workflow's token may only read the repo. Only the images job may write packages, and it publishes only on `main`. Checkout doesn't keep the token in `.git/config`. No secrets besides GitHub's built-in token.
+- **Scan before publish.** Each image is built into the runner first and scanned; only a clean image is pushed.
+- **Trivy fails on fixable critical holes only** (`ignore-unfixed`). A critical hole with no fix yet in a base image can't be fixed by any change of ours, and failing on it would block every build until the base image's makers fix it. Those are listed in the log by a second scan that doesn't fail. Agreed with Amos before building.
+- **Coverage counts only real code**, every file of it, including files no test imports. Tests themselves aren't counted. Starting coverage: Python 85% (the hand-run `demo_agent.py` has no test), tickets-server 92%, admin-api 94%.
+- **Ruff** runs its default rules except three that ask for shorter one-line forms (merged `with` blocks, `enumerate`, `max()`), which this project writes out step by step on purpose. Two deliberate `except Exception` catches in the gateway carry a `noqa` comment saying why.
+
 ## Tradeoffs
 
 **1. Python for the gateway, Java for three services.** Python is the language I already know, and the MCP docs list its SDK as Tier 1 (the Java SDK is Tier 2), so the gateway, the core of the project, gets built without also learning a new language. Java was named in 10 of the 16 internship postings I read, so the tickets server, admin API and audit service are in Java. The cost is two toolchains (pip and Maven), two test setups and two sets of Docker images. It also proves something useful: the gateway only speaks MCP, so it doesn't care what language a tool server uses.
@@ -163,3 +181,6 @@ When a rate limit changes, the agent's bucket switches to the new limit: time be
 - **Step 6:** The setup script makes new keys rather than importing old hashes; `policy.yaml` no longer holds hashes.
 - **Step 6:** The agent tables live in an `admin` schema owned by admin-api's own database user, so Flyway never touches the audit log and the gateway can only read the rules.
 - **Step 6:** No Spring Security: one admin token checked by a small filter is all the PRD asks for, and is easier to read and test.
+- **Step 7:** CI runs on pull requests and pushes to `main`, not on every push to every branch.
+- **Step 7:** Trivy fails only on critical holes that have a fix (`ignore-unfixed`); unfixed ones are listed.
+- **Step 7:** `ruff check` only, not `ruff format`: the PRD asks for the linter, and reformatting 23 files would have buried real changes.

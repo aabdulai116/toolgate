@@ -1,8 +1,10 @@
 # ToolGate
 
+[![CI](https://github.com/aabdulai116/toolgate/actions/workflows/ci.yml/badge.svg)](https://github.com/aabdulai116/toolgate/actions/workflows/ci.yml)
+
 ToolGate is a gateway that sits between AI agents and the tool servers they use over MCP (Model Context Protocol). Agents connect to one address instead of to every tool server. The gateway checks each agent's key, shows it only the tools it may use, limits how fast it can call them, and records every call in an audit log.
 
-**Status: work in progress, Step 6 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. The full plan is in [docs/PRD.md](docs/PRD.md).
+**Status: work in progress, Step 7 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. GitHub Actions tests every change and publishes the images. The full plan is in [docs/PRD.md](docs/PRD.md).
 
 <!-- A 2 minute demo video goes here once the project is finished. -->
 
@@ -141,11 +143,12 @@ Stop everything with `docker compose down`. Add `-v` to also delete the database
 
 ## Run the tests
 
-The Python tests need Postgres running:
+The Python tests need Postgres running. This also lints the code with ruff and fails if the tests cover less than 80% of it, the same as CI:
 
 ```bash
 docker compose up -d --wait postgres
-.venv/bin/python -m pytest -q
+.venv/bin/ruff check .
+.venv/bin/python -m pytest -q --cov --cov-fail-under=80
 ```
 
 The Java tests for admin-api start their own Postgres in Docker with [Testcontainers](https://testcontainers.com). With Colima, tell Testcontainers where Docker is first:
@@ -154,10 +157,22 @@ The Java tests for admin-api start their own Postgres in Docker with [Testcontai
 export DOCKER_HOST=unix://$HOME/.colima/default/docker.sock TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
 ```
 
+`verify` runs the tests and then fails if they cover less than 80% of the lines (the report is in `target/site/jacoco/index.html`):
+
 ```bash
-(cd services/admin-api && ./mvnw test)
-(cd servers/tickets && ./mvnw test)
+(cd services/admin-api && ./mvnw verify)
+(cd servers/tickets && ./mvnw verify)
 ```
+
+## CI/CD
+
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every pull request and every push to `main`:
+
+1. **Python:** ruff, then all pytest tests against Postgres, failing under 80% coverage.
+2. **Java:** `./mvnw verify` for tickets-server and admin-api, failing under 80% coverage.
+3. **Images**, only once both pass: builds the five images and scans each with [Trivy](https://trivy.dev), failing on any critical security hole that has a fix. On `main` it then publishes them to GitHub Container Registry as `ghcr.io/aabdulai116/toolgate-<service>:<commit>`.
+
+Every action is pinned to a full commit SHA.
 
 ## Docs
 

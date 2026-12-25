@@ -132,3 +132,19 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
 - Turned keys off at random moments: refused after 1.8 to 6.5 seconds, never more than 10.
 - Done check with curl and the admin token only: created an agent allowed `notes_*`, got its key, `notes_search` worked through the gateway, `sql_query` was "not permitted", the key was refused 4.68 seconds after turning it off and on every call after that, and `admin_log` showed all four changes. Passed.
 - Fresh clone of the branch, following the README word for word: all seven containers healthy, the setup script made two keys (and none on a second run), the demos and every admin-api `curl` in the README worked, and all tests passed.
+
+## Step 7: GitHub Actions for CI/CD (December 2026)
+
+**What I asked:** A workflow that lints with ruff and runs all tests on every pull request, fails under 80% coverage for Python (pytest-cov) and Java (JaCoCo), builds an image per service after the tests pass, tags it with the commit, scans it with Trivy, publishes it to ghcr.io, with every action pinned to a full commit SHA. I agreed to its suggestion that Trivy fail only on critical holes that have a fix.
+
+**What it got wrong, or what we caught:**
+- It ran an interactive git command (`git add -p`) by mistake again while splitting one file between two commits. With no input it added nothing, which it checked before going on, and it staged the file a different way.
+- Its first coverage number (96%) counted the test files themselves and left out files no test imports. It changed the settings so only real code counts, every file of it; the honest number is 85%.
+- Ruff's defaults asked for shorter one-line forms in places. It turned those three rules off instead of rewriting the code, because this project writes each step out on purpose.
+
+**How we checked:**
+- Looked up every action's latest release and its commit SHA on GitHub, and read each action's inputs at that exact SHA before using them. Checked that every `uses:` line is a 40-character SHA.
+- Ran the Python and Java jobs' commands exactly as written, in a clean clone with no `.env`: ruff clean, 217 Python tests at 84.61% coverage, 20 + 41 Java tests at 92% and 94%.
+- Showed both coverage bars really fail a build, by raising each to 99% for one run.
+- Built all five images and scanned them with the same Trivy version: no critical holes. Then scanned a years-old Alpine image to show the scan really fails a build on a fixable critical hole (exit 1).
+- Not checkable on my computer: the parts that only exist on GitHub (the runner's Java download, logging in to ghcr.io, publishing). The pull request run and the merge test those; the done check result is added after the merge.
