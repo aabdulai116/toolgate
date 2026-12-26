@@ -1,0 +1,37 @@
+# The front door from outside the cluster, using Gateway API.
+# (Two things are called "gateway" here. The Gateway below is Kubernetes'
+# entry point for outside traffic; it sends requests on to our ToolGate
+# gateway's Service, named gateway.)
+#
+# cloud-provider-kind implements it on kind: it starts a small Envoy proxy in
+# Docker and, on a Mac, publishes a port on localhost for it. k8s/up.sh
+# prints that port.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: toolgate
+  namespace: toolgate
+spec:
+  gatewayClassName: cloud-provider-kind
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+# Every request to the Gateway goes to the ToolGate gateway. admin-api and
+# the tool servers get no route, so they can't be reached from outside.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: gateway
+  namespace: toolgate
+spec:
+  parentRefs:
+    - name: toolgate
+  rules:
+    - backendRefs:
+        - name: gateway
+          port: 8000

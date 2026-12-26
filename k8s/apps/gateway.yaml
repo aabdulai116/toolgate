@@ -1,0 +1,91 @@
+# The ToolGate gateway, the one part agents talk to. Two copies from the
+# start: if one pod dies, the other keeps serving while Kubernetes replaces it.
+#
+# Known gap until Step 11: each copy keeps its own rate limit counts in
+# memory, so an agent whose calls land on both copies gets up to about twice
+# its limit. See docs/design.md.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: toolgate
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gateway
+  template:
+    metadata:
+      labels:
+        app: gateway
+    spec:
+      # Kubernetes would otherwise put variables like NOTES_PORT into every
+      # pod, one set per Service. Nothing here uses them, and REDIS_PORT or
+      # POSTGRES_PORT can clash with settings the programs read.
+      enableServiceLinks: false
+      # The pod never talks to the Kubernetes API, so it gets no token for it.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: toolgate/gateway:dev
+          # The image is loaded into the cluster with kind load, not pulled.
+          imagePullPolicy: Never
+          env:
+            # Programs inside the cluster reach it as gateway:8000.
+            - name: ALLOWED_HOSTS
+              value: gateway
+            - name: GATEWAY_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: toolgate-secrets, key: GATEWAY_DB_PASSWORD}
+            # $(NAME) is filled in by Kubernetes from the variable above.
+            - name: TOOLGATE_DATABASE_URL
+              value: postgresql://toolgate_gateway:$(GATEWAY_DB_PASSWORD)@postgres:5432/toolgate
+          ports:
+            - name: http
+              containerPort: 8000
+          # The same locks as in docker-compose.yml.
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            # toolgate.yaml: which tool servers exist and where. The image
+            # reads it from /config/toolgate.yaml.
+            - name: config
+              mountPath: /config
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+      volumes:
+        - name: config
+          configMap:
+            name: gateway-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: toolgate
+spec:
+  selector:
+    app: gateway
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
