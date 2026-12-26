@@ -21,3 +21,6 @@ gateway/audit.db-*
 
 # Coverage data from pytest-cov
 .coverage
+
+# Kubernetes tools downloaded by scripts/install-k8s-tools.sh
+.tools/
