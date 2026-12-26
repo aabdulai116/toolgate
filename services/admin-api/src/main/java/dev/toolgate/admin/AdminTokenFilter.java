@@ -3,6 +3,7 @@ package dev.toolgate.admin;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Set;
 
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -14,13 +15,18 @@ import org.springframework.web.filter.OncePerRequestFilter;
 
 /**
  * Every request needs "Authorization: Bearer <ADMIN_TOKEN>", except the
- * health check, which Docker and Kubernetes call without a token.
+ * health checks, which Docker and Kubernetes call without a token.
  */
 @Component
 public class AdminTokenFilter extends OncePerRequestFilter {
 
 	static final int MIN_TOKEN_LENGTH = 32;
-	static final String HEALTH_PATH = "/actuator/health";
+	// The overall check (Docker Compose) and the two Kubernetes probes. Each
+	// answers only "UP" or "DOWN".
+	static final Set<String> HEALTH_PATHS = Set.of(
+			"/actuator/health",
+			"/actuator/health/liveness",
+			"/actuator/health/readiness");
 	private static final String BEARER = "Bearer ";
 
 	private final byte[] tokenHash;
@@ -37,7 +43,7 @@ public class AdminTokenFilter extends OncePerRequestFilter {
 	protected boolean shouldNotFilter(HttpServletRequest request) {
 		// Exact match on the path as sent. A looser test, like startsWith,
 		// would let "/actuator/health/../../agents" through without a token.
-		return HEALTH_PATH.equals(request.getRequestURI()) && "GET".equals(request.getMethod());
+		return HEALTH_PATHS.contains(request.getRequestURI()) && "GET".equals(request.getMethod());
 	}
 
 	@Override
