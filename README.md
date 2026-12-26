@@ -4,7 +4,7 @@
 
 ToolGate is a gateway that sits between AI agents and the tool servers they use over MCP (Model Context Protocol). Agents connect to one address instead of to every tool server. The gateway checks each agent's key, shows it only the tools it may use, limits how fast it can call them, and records every call in an audit log.
 
-**Status: work in progress, Step 7 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. GitHub Actions tests every change and publishes the images. The full plan is in [docs/PRD.md](docs/PRD.md).
+**Status: work in progress, Step 8 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. GitHub Actions tests every change and publishes the images. It also runs on a local Kubernetes cluster (kind), with two gateway copies. The full plan is in [docs/PRD.md](docs/PRD.md).
 
 <!-- A 2 minute demo video goes here once the project is finished. -->
 
@@ -163,6 +163,43 @@ export DOCKER_HOST=unix://$HOME/.colima/default/docker.sock TESTCONTAINERS_DOCKE
 (cd services/admin-api && ./mvnw verify)
 (cd servers/tickets && ./mvnw verify)
 ```
+
+## Run it on Kubernetes (kind)
+
+The same parts on a local Kubernetes cluster: Postgres as a StatefulSet, everything else as Deployments, and two copies of the gateway. Needs Docker (Colima), the images from `docker compose build`, and a `.env` as above.
+
+```bash
+scripts/install-k8s-tools.sh
+export PATH="$PWD/.tools/bin:$PATH"
+docker compose build
+k8s/up.sh
+```
+
+`install-k8s-tools.sh` downloads kind v0.33.0 and kubectl v1.37.4 into `.tools/bin` (nothing system-wide) and checks each against a SHA-256 written in the script. `up.sh` creates the cluster, loads the images, makes the ConfigMaps and the Secret, starts everything and waits for it. It can be run again at any time, for example after rebuilding an image.
+
+The front door is a Gateway API Gateway, run by [cloud-provider-kind](https://github.com/kubernetes-sigs/cloud-provider-kind), reachable only from this computer:
+
+```bash
+kubectl -n toolgate get pods
+TOOLGATE_URL=http://localhost:8080/mcp TOOLGATE_KEY=<reader key> .venv/bin/python gateway/demo_agent.py
+```
+
+The cluster has its own database, so add the agents to it through admin-api, which has no route from outside; `kubectl port-forward` connects a port on this computer to it (18090, since Compose may hold 8090):
+
+```bash
+kubectl -n toolgate port-forward svc/admin-api 18090:8090 &
+ADMIN_URL=http://127.0.0.1:18090 .venv/bin/python scripts/seed_agents.py
+```
+
+To remove the cluster and its helpers:
+
+```bash
+kind delete cluster --name toolgate
+docker rm -f toolgate-cloud-provider-kind toolgate-front-door
+docker network rm toolgate-kind
+```
+
+Known gap until Step 11: each gateway copy keeps its own rate limit counts, so an agent whose calls are spread over both copies gets up to twice its limit.
 
 ## CI/CD
 

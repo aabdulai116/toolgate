@@ -149,3 +149,22 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
 - Built all five images and scanned them with the same Trivy version: no critical holes. Then scanned a years-old Alpine image to show the scan really fails a build on a fixable critical hole (exit 1).
 - Not checkable on my computer: the parts that only exist on GitHub (the runner's Java download, logging in to ghcr.io, publishing). The pull request run and the merge test those; the done check result is added after the merge.
 - **Done check (after the merge): passed.** The pull request run and the run on the merge commit `f486a9f` passed all 8 jobs. All five images are on ghcr.io tagged with that commit, and each can be pulled without logging in (HTTP 200 for the manifest), so they're public. Branch protection was turned on afterwards (it can only require checks GitHub has already seen): `main` needs a pull request with all 8 checks passing, for admins too, and force pushes are blocked.
+
+## Step 8: Kubernetes on your laptop (December 2026)
+
+**What I asked:** Run every part on a local kind cluster: plain YAML, Postgres as a StatefulSet, the gateway config in a ConfigMap, passwords in a Secret, health probes, two gateway copies, `kubectl port-forward` first and then a Gateway API front door with cloud-provider-kind. Also, from Step 7: turn on branch protection.
+
+**What it got wrong, or what we caught:**
+- In Step 6 it had written a test that required admin-api's `/actuator/health/liveness` to need the admin token. On Kubernetes that made the liveness probe get 401, so Kubernetes kept killing a healthy admin-api. It changed the test to expect the probes to be open (it failed with 401), then fixed the filter.
+- It planned to download the cloud-provider-kind program, then found in its README that on macOS it needs `sudo`, and switched to its official container image.
+- It didn't expect cloud-provider-kind to publish Envoy's admin page on every address. It found it while checking which ports were open on my Mac, reached the admin page through my Wi-Fi address, and deleted the Gateway at once to close it.
+- To fix that, it asked me to change a Colima setting (Docker's default `ip` to 127.0.0.1). I agreed, it changed `~/.colima/default/colima.yaml` and restarted Colima, and then found the setting doesn't cover kind's Docker network at all: in Docker 29 it only applies to the default network. The real fix was a Docker network of the cluster's own, created with an option that binds ports to 127.0.0.1. The Colima change stayed in place but does nothing for ToolGate.
+- Its first `up.sh` guessed the Docker label cloud-provider-kind puts on Envoy; it read the real label from the running container before relying on it.
+
+**How we checked:**
+- Done check: all 8 pods Running; tools called through the Gateway API front door with both agents (the reader can't use `sql_query`; the analyst reached all three tool servers, including the Java one); a wrong key was refused. While a loop made a call every 1.2 seconds for 45 seconds, one gateway pod was deleted: 36 calls, 0 failed, and a new pod was Running and ready within 4 seconds.
+- Two copies, two rate limits: the reader (30 calls a minute) got 60 of 60 calls through the front door, and 30 of 60 when all went to one copy.
+- Deleted the Postgres pod: the agents were still there on its disk, and calls kept working.
+- From my Mac's Wi-Fi address, no cluster port answers (Envoy admin, front door, Kubernetes API); `up.sh`'s guard caught a real exposure and deleted the Gateway, before the network fix.
+- No password or the admin token appears in any pod log, in the stored Kubernetes objects or in git.
+- The tool installer refuses a download whose SHA-256 doesn't match (tested with one changed digit). shellcheck finds nothing in the shell scripts. 217 Python tests and 42 admin-api tests pass.

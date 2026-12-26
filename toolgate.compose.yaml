@@ -1,6 +1,7 @@
 # The gateway's tool servers when everything runs in Docker Compose
-# (docker-compose.yml mounts this file as the gateway's config). Each server
-# is reached by its Compose service name. toolgate.yaml is the same list for
+# (docker-compose.yml mounts this file as the gateway's config) or on Kubernetes
+# (k8s/up.sh puts it in the gateway-config ConfigMap). Each server is reached by
+# its service name, which is the same in both. toolgate.yaml is the same list for
 # running the services by hand on this computer.
 servers:
   - name: notes
