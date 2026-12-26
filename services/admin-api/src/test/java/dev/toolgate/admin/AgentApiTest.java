@@ -113,11 +113,27 @@ class AgentApiTest {
 				.andExpect(jsonPath("$.components").doesNotExist());
 	}
 
+	// Kubernetes calls these two without a token; see k8s/apps/admin-api.yaml.
+	@Test
+	void probesNeedNoTokenAndSayOnlyUp() throws Exception {
+		mvc.perform(get("/actuator/health/liveness"))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.status").value("UP"))
+				.andExpect(jsonPath("$.components").doesNotExist());
+		mvc.perform(get("/actuator/health/readiness"))
+				.andExpect(status().isOk())
+				.andExpect(jsonPath("$.status").value("UP"))
+				.andExpect(jsonPath("$.components").doesNotExist());
+	}
+
 	@Test
 	void pathTricksAroundHealthStillNeedTheToken() throws Exception {
 		mvc.perform(get("/actuator/health/../../agents")).andExpect(status().isUnauthorized());
-		mvc.perform(get("/actuator/health/liveness")).andExpect(status().isUnauthorized());
+		mvc.perform(get("/actuator/health/liveness/../../../agents")).andExpect(status().isUnauthorized());
+		mvc.perform(get("/actuator/health/livenessx")).andExpect(status().isUnauthorized());
+		mvc.perform(get("/actuator/health/ping")).andExpect(status().isUnauthorized());
 		mvc.perform(post("/actuator/health")).andExpect(status().isUnauthorized());
+		mvc.perform(post("/actuator/health/readiness")).andExpect(status().isUnauthorized());
 	}
 
 	@Test

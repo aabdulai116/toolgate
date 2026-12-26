@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Runs ToolGate on a local kind cluster. Safe to run again: each step skips
+# or updates what already exists.
+#
+# Needs: Docker running, the images built (docker compose build), the tools
+# from scripts/install-k8s-tools.sh, and a .env with the passwords and admin
+# token (see .env.example).
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+export PATH="$PWD/.tools/bin:$PATH"
+
+CLUSTER=toolgate
+# The cluster's own Docker network, instead of kind's shared "kind" network.
+# Its host_binding_ipv4 option makes every port published on it bind to
+# 127.0.0.1 only. That matters because cloud-provider-kind publishes all of
+# Envoy's ports, Envoy's admin page included, and Docker would otherwise put
+# them on every address of this computer. (Docker's daemon-wide "ip" setting
+# doesn't help: it only covers Docker's default network.)
+NETWORK=toolgate-kind
+# kind and cloud-provider-kind both read this to pick the network. kind has
+# called it experimental since 2020; it is how kind supports custom networks.
+export KIND_EXPERIMENTAL_DOCKER_NETWORK=$NETWORK
+NAMESPACE=toolgate
+IMAGES="toolgate/gateway:dev toolgate/notes-server:dev toolgate/sql-server:dev toolgate/tickets-server:dev toolgate/admin-api:dev"
+CPK_NAME=toolgate-cloud-provider-kind
+CPK_IMAGE=registry.k8s.io/cloud-provider-kind/cloud-controller-manager:v0.12.0@sha256:1b97632e5dfec8f83c7e970cf18cedb9e6b707e272011d712cabf6ab59d323c9
+FRONT_DOOR_NAME=toolgate-front-door
+FRONT_DOOR_IMAGE=alpine/socat:1.8.1.3@sha256:c20bdf9720e300a0bf4995b28f795e45ff76ad1ad154a659e8e5f4e8e91e9ef6
+FRONT_DOOR_PORT=${FRONT_DOOR_PORT:-8080}
+SECRET_KEYS="POSTGRES_PASSWORD GATEWAY_DB_PASSWORD SQL_READER_DB_PASSWORD ADMIN_DB_PASSWORD ADMIN_TOKEN"
+
+for tool in kind kubectl docker; do
+  if ! command -v "$tool" >/dev/null; then
+    echo "missing $tool: run scripts/install-k8s-tools.sh first (docker: start Colima)" >&2
+    exit 1
+  fi
+done
+if [ ! -f .env ]; then
+  echo "missing .env: copy .env.example and fill it in (see README)" >&2
+  exit 1
+fi
+
+echo "== network"
+if docker network inspect "$NETWORK" >/dev/null 2>&1; then
+  binding=$(docker network inspect "$NETWORK" --format '{{index .Options "com.docker.network.bridge.host_binding_ipv4"}}')
+  if [ "$binding" != "127.0.0.1" ]; then
+    echo "network $NETWORK exists but doesn't bind ports to 127.0.0.1; delete the cluster and the network, then run this again" >&2
+    exit 1
+  fi
+else
+  docker network create --driver bridge \
+    --opt com.docker.network.bridge.host_binding_ipv4=127.0.0.1 \
+    --opt com.docker.network.bridge.enable_ip_masquerade=true \
+    "$NETWORK" >/dev/null
+fi
+
+echo "== cluster"
+if kind get clusters | grep -qx "$CLUSTER"; then
+  echo "cluster $CLUSTER already exists"
+  node_network=$(docker inspect "$CLUSTER-control-plane" --format '{{range $name, $settings := .NetworkSettings.Networks}}{{$name}}{{end}}')
+  if [ "$node_network" != "$NETWORK" ]; then
+    echo "cluster $CLUSTER is on the Docker network '$node_network', not $NETWORK." >&2
+    echo "Delete it (kind delete cluster --name $CLUSTER) and run this again." >&2
+    exit 1
+  fi
+else
+  kind create cluster --config k8s/kind.yaml
+fi
+kubectl config use-context "kind-$CLUSTER" >/dev/null
+
+echo "== images"
+for image in $IMAGES; do
+  if ! docker image inspect "$image" >/dev/null 2>&1; then
+    echo "missing image $image: run docker compose build first" >&2
+    exit 1
+  fi
+done
+# Copies the images from Docker into the cluster's node. Nothing is pulled
+# from a registry, so the pods run exactly what was just built.
+# shellcheck disable=SC2086
+kind load docker-image --name "$CLUSTER" $IMAGES
+
+echo "== cloud-provider-kind (serves the Gateway API front door)"
+# Its official container image, instead of the program: on macOS the program
+# needs sudo. In the container it talks to Docker through the socket, and
+# starts one Envoy proxy container for each Gateway.
+#
+# Its own port mapping (--enable-lb-port-mapping) is left off: with Colima it
+# doesn't work (Colima connects over IPv6, Envoy only answers on IPv4). The
+# front-door step below does it instead, on a fixed port.
+#
+# It still publishes every Envoy port, Envoy's admin page included. On the
+# $NETWORK network those land on 127.0.0.1 only; the front-door step checks
+# this and deletes the Gateway if any port is open beyond this computer.
+if [ -z "$(docker ps --quiet --filter "name=^${CPK_NAME}$")" ]; then
+  docker rm --force "$CPK_NAME" >/dev/null 2>&1 || true
+  docker run --detach --name "$CPK_NAME" --restart unless-stopped \
+    --network "$NETWORK" \
+    --env "KIND_EXPERIMENTAL_DOCKER_NETWORK=$NETWORK" \
+    --volume /var/run/docker.sock:/var/run/docker.sock \
+    "$CPK_IMAGE" >/dev/null
+fi
+# It installs the Gateway API resource types (CRDs) itself when it starts.
+for _ in $(seq 1 60); do
+  if kubectl get crd gateways.gateway.networking.k8s.io >/dev/null 2>&1; then
+    break
+  fi
+  sleep 2
+done
+kubectl wait --for condition=Established --timeout=60s crd/gateways.gateway.networking.k8s.io crd/httproutes.gateway.networking.k8s.io
+
+echo "== settings and secrets"
+kubectl apply -f k8s/apps/00-namespace.yaml
+# Made from the real files, so there is one copy of each to keep up to date.
+# "create --dry-run | apply" turns create into "create or update".
+kubectl create configmap toolgate-db --namespace "$NAMESPACE" --from-file=db/ \
+  --dry-run=client --output yaml | kubectl apply --server-side --force-conflicts -f -
+# The tool servers have the same names inside the cluster as in Compose, so
+# the Compose version of toolgate.yaml is the right one here too.
+kubectl create configmap gateway-config --namespace "$NAMESPACE" --from-file=toolgate.yaml=toolgate.compose.yaml \
+  --dry-run=client --output yaml | kubectl apply --server-side --force-conflicts -f -
+
+# Only the five values the cluster needs go into the Secret, not the whole
+# .env (which also holds agent keys). The temporary file is readable only by
+# you and deleted at once; values never appear on a command line.
+SECRET_FILE=$(mktemp)
+chmod 600 "$SECRET_FILE"
+trap 'rm -f "$SECRET_FILE"' EXIT
+for key in $SECRET_KEYS; do
+  line=$(grep -E "^${key}=." .env | tail -n 1 || true)
+  if [ -z "$line" ]; then
+    echo "set $key in .env (see .env.example)" >&2
+    exit 1
+  fi
+  echo "$line" >> "$SECRET_FILE"
+done
+kubectl create secret generic toolgate-secrets --namespace "$NAMESPACE" --from-env-file="$SECRET_FILE" \
+  --dry-run=client --output yaml | kubectl apply --server-side --force-conflicts -f -
+rm -f "$SECRET_FILE"
+
+echo "== apps"
+kubectl apply -f k8s/apps/
+echo "waiting for everything to be ready (the gateway restarts until admin-api has made the rules tables; that is expected)"
+kubectl --namespace "$NAMESPACE" rollout status statefulset/postgres --timeout=180s
+for deployment in redis notes sql tickets admin-api gateway; do
+  kubectl --namespace "$NAMESPACE" rollout status "deployment/$deployment" --timeout=300s
+done
+
+echo "== front door"
+kubectl --namespace "$NAMESPACE" wait --for condition=Programmed --timeout=120s gateway/toolgate
+gateway_ip=$(kubectl --namespace "$NAMESPACE" get gateway toolgate --output jsonpath='{.status.addresses[0].value}')
+
+# Every port Envoy publishes must be on 127.0.0.1 only.
+envoy=$(docker ps --quiet --filter "label=io.x-k8s.cloud-provider-kind.gateway.name=$NAMESPACE/toolgate/toolgate")
+open_ports=$(docker inspect "$envoy" --format '{{range $port, $bindings := .NetworkSettings.Ports}}{{range $bindings}}{{.HostIp}}:{{.HostPort}} {{end}}{{end}}' \
+  | tr ' ' '\n' | grep -v '^$' | grep -v '^127\.0\.0\.1:' || true)
+if [ -n "$open_ports" ]; then
+  kubectl --namespace "$NAMESPACE" delete gateway toolgate
+  echo "stopped: the Gateway's Envoy proxy was published beyond this computer ($open_ports)," >&2
+  echo "including Envoy's admin page, so the Gateway was deleted again. Envoy must run on" >&2
+  echo "the $NETWORK network, which binds ports to 127.0.0.1. Check that the" >&2
+  echo "$CPK_NAME container has KIND_EXPERIMENTAL_DOCKER_NETWORK=$NETWORK." >&2
+  exit 1
+fi
+# A tiny forwarder from 127.0.0.1 on this computer to the Gateway's address
+# inside Docker. Only this computer can reach it, like the ports in Compose.
+# Made again on each run, because the Gateway's address can change.
+docker rm --force "$FRONT_DOOR_NAME" >/dev/null 2>&1 || true
+docker run --detach --name "$FRONT_DOOR_NAME" --restart unless-stopped \
+  --network "$NETWORK" \
+  --publish "127.0.0.1:$FRONT_DOOR_PORT:8080" \
+  --read-only --cap-drop ALL --security-opt no-new-privileges:true --user 65534:65534 \
+  "$FRONT_DOOR_IMAGE" "TCP-LISTEN:8080,fork,reuseaddr" "TCP:$gateway_ip:80" >/dev/null
+
+kubectl --namespace "$NAMESPACE" get pods
+echo "ToolGate is reachable from this computer at http://localhost:$FRONT_DOOR_PORT/mcp"

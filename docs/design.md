@@ -1,6 +1,6 @@
 # ToolGate design
 
-Status: Step 7 of 12. Two Python tool servers, one Java tool server, the gateway and the Java admin API exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log to Postgres. It reads the agent rules from Postgres, where admin-api manages them. GitHub Actions tests every change and publishes the images. Sections marked *(planned)* describe parts that are not built yet.
+Status: Step 8 of 12. Two Python tool servers, one Java tool server, the gateway and the Java admin API exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log to Postgres. It reads the agent rules from Postgres, where admin-api manages them. GitHub Actions tests every change and publishes the images. The same parts also run on a local kind cluster, with two gateway copies. Sections marked *(planned)* describe parts that are not built yet.
 
 ## Problem
 
@@ -60,8 +60,8 @@ For each agent the rules hold: SHA-256 hashes of its keys, the tools it may use 
 **Why plain SHA-256 for keys:** slow password hashes such as bcrypt exist to stop guessing of short passwords that people choose. Our keys are 256-bit random strings (made by admin-api with Java's `SecureRandom`), which can't be guessed, so a fast hash is enough and keeps each request fast.
 
 **Known gaps (accepted for now):**
-- Requests with a wrong key aren't rate limited, because there's no agent to count them against. Each one also writes an audit row, so a flood of bad requests can grow the audit log. Guessing a key is not practical, but the flood is. Revisit with Kubernetes ingress limits (Step 8).
-- The rate limit lives in one gateway's memory. It resets on restart, and two gateway copies each keep their own count. The PRD fixes this in Step 11.
+- Requests with a wrong key aren't rate limited, because there's no agent to count them against. Each one also writes an audit row, so a flood of bad requests can grow the audit log. Guessing a key is not practical, but the flood is. Not addressed in Step 8 (the PRD's Step 8 doesn't cover it); a limit per caller address at the front door is one option for later.
+- The rate limit lives in one gateway's memory. It resets on restart, and two gateway copies each keep their own count. Measured on kind in Step 8: the reader agent (30 calls a minute) got 60 of 60 calls through the front door, and 30 of 60 when all calls went to one copy. The PRD fixes this in Step 11.
 - If writing an audit row fails, the gateway logs the error and still returns the call's result. The call has already happened by then, so failing it would not undo it. A broken audit log at startup stops the gateway with a clear error.
 - The audit log grows without limit. Step 12 puts a queue in front of it.
 - Changing an agent's rate limit keeps the tokens it has saved, up to the new limit. Lowering a limit takes effect at once; raising it lets the bucket fill at the new rate rather than filling it at once.
@@ -149,6 +149,31 @@ Choices:
 - **Coverage counts only real code**, every file of it, including files no test imports. Tests themselves aren't counted. Starting coverage: Python 85% (the hand-run `demo_agent.py` has no test), tickets-server 92%, admin-api 94%.
 - **Ruff** runs its default rules except three that ask for shorter one-line forms (merged `with` blocks, `enumerate`, `max()`), which this project writes out step by step on purpose. Two deliberate `except Exception` catches in the gateway carry a `noqa` comment saying why.
 
+## Kubernetes on kind (Step 8)
+
+`k8s/apps/` holds one plain YAML file per part, in the `toolgate` namespace. `k8s/up.sh` builds the rest from the real files: the `toolgate-db` ConfigMap from `db/`, the `gateway-config` ConfigMap from `toolgate.compose.yaml` (the services keep their Compose names, so the same list works), and the `toolgate-secrets` Secret from five values in `.env`.
+
+| Part | Kind | Copies | Notes |
+|---|---|---|---|
+| postgres | StatefulSet + headless Service | 1 | 1 Gi disk of its own; `db/init.sh` sets it up on first start, as in Compose |
+| redis | Deployment | 1 | Not used until Step 11 |
+| notes, sql, tickets | Deployment | 1 each | No route from outside |
+| admin-api | Deployment | 1 | No route from outside; reached with `kubectl port-forward` |
+| gateway | Deployment | 2 | The only part behind the front door |
+
+- **Same locks as Compose** for our four services: user 10001, read-only files, no Linux capabilities, no privilege escalation, plus the default seccomp profile. Each pod also gets no Kubernetes API token (`automountServiceAccountToken: false`), and `enableServiceLinks: false`, so Kubernetes doesn't add variables like `REDIS_PORT` that can clash with settings programs read.
+- **Probes.** Python services: `/healthz` for readiness and liveness. Java services: Spring Boot's `/actuator/health/liveness` and `/readiness`, with a startup probe allowing 60 seconds. Postgres: `pg_isready` over TCP, so it isn't ready until the first-start scripts finish. Bug found: admin-api's token check only let `/actuator/health` through, so Kubernetes' liveness probe got 401 and kept restarting a healthy admin-api. Fixed by allowing the two probe paths exactly (still GET only, still refusing path tricks), with a test that failed first.
+- **Start order.** Kubernetes has no `depends_on`. The gateway and admin-api exit while Postgres or admin-api's tables aren't there yet, and Kubernetes restarts them until they are: a fresh start shows two to four restarts, then everything is ready in about a minute.
+- **Images** are loaded with `kind load docker-image` and use `imagePullPolicy: Never`, so pods run exactly what was built locally. After rebuilding an image, run `k8s/up.sh` again and restart that Deployment.
+
+### The front door on a Mac
+
+The PRD's plan: Gateway API, served by cloud-provider-kind. Two problems came up with Colima, and the setup works around both:
+
+- **cloud-provider-kind runs as a container** (its official image, pinned by digest), not as a program: on macOS the program needs `sudo`.
+- **Envoy's admin page was open to the local network.** cloud-provider-kind runs each Gateway as an Envoy container and always publishes all its ports, the admin page included, on every address. Colima turned that into a port open on the Mac's Wi-Fi address (checked: HTTP 200 from the LAN address, with the macOS firewall off). Docker's daemon-wide `ip` setting doesn't help, because it only covers Docker's default network (tried, and checked). The fix: the cluster runs on its own Docker network, `toolgate-kind`, created with `com.docker.network.bridge.host_binding_ipv4=127.0.0.1`, so every port published on it binds to 127.0.0.1 only. kind and cloud-provider-kind are pointed at it with `KIND_EXPERIMENTAL_DOCKER_NETWORK`. `up.sh` checks Envoy's published ports after every run and deletes the Gateway if any is open beyond this computer.
+- **The mapped port didn't work.** cloud-provider-kind's own port mapping publishes Envoy's port, but Colima connects to it over IPv6 and Envoy only answers on IPv4, so every call got an empty reply. Instead, a tiny `socat` container (`toolgate-front-door`, read-only, no capabilities, user nobody) listens on `127.0.0.1:8080` and forwards to the Gateway's IPv4 address on the cluster's network.
+
 ## Tradeoffs
 
 **1. Python for the gateway, Java for three services.** Python is the language I already know, and the MCP docs list its SDK as Tier 1 (the Java SDK is Tier 2), so the gateway, the core of the project, gets built without also learning a new language. Java was named in 10 of the 16 internship postings I read, so the tickets server, admin API and audit service are in Java. The cost is two toolchains (pip and Maven), two test setups and two sets of Docker images. It also proves something useful: the gateway only speaks MCP, so it doesn't care what language a tool server uses.
@@ -184,3 +209,7 @@ Choices:
 - **Step 7:** CI runs on pull requests and pushes to `main`, not on every push to every branch.
 - **Step 7:** Trivy fails only on critical holes that have a fix (`ignore-unfixed`); unfixed ones are listed.
 - **Step 7:** `ruff check` only, not `ruff format`: the PRD asks for the linter, and reformatting 23 files would have buried real changes.
+- **Step 8:** plain YAML plus a script (`k8s/up.sh`) that makes the ConfigMaps and Secret from the real files, instead of copying `db/` and `toolgate.yaml` into YAML. Helm replaces it in Step 9.
+- **Step 8:** the cluster runs on its own Docker network that binds published ports to 127.0.0.1, because cloud-provider-kind exposed Envoy's admin page to the local network.
+- **Step 8:** a socat forwarder on `127.0.0.1:8080` instead of cloud-provider-kind's port mapping, which doesn't work with Colima.
+- **Step 8:** admin-api's liveness and readiness probes are reachable without the admin token, like `/actuator/health`.

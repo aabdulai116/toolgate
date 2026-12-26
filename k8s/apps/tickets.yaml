@@ -1,0 +1,79 @@
+# tickets-server, the Java tool server. Only the gateway calls it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tickets
+  namespace: toolgate
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tickets
+  template:
+    metadata:
+      labels:
+        app: tickets
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tickets
+          image: toolgate/tickets-server:dev
+          imagePullPolicy: Never
+          ports:
+            - name: http
+              containerPort: 8003
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            # Tomcat, the web server inside Spring Boot, needs a folder to write to.
+            - name: tmp
+              mountPath: /tmp
+          # Spring Boot turns these two addresses on by itself when it sees
+          # it runs on Kubernetes. Liveness: is the program working at all.
+          # Readiness: should it get traffic right now.
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            # Up to 60 seconds to start; the probes below begin after that.
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tickets
+  namespace: toolgate
+spec:
+  selector:
+    app: tickets
+  ports:
+    - name: http
+      port: 8003
+      targetPort: http

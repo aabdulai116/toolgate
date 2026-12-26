@@ -1,0 +1,6 @@
+# Everything of ToolGate's lives in this one namespace, so it can be listed,
+# and deleted, as one group.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: toolgate
