@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Runs ToolGate on a local kind cluster. Safe to run again: each step skips
-# or updates what already exists.
+# Runs ToolGate on a local kind cluster, installed with the Helm chart in
+# charts/toolgate. Safe to run again: each step skips or updates what already
+# exists, and the chart is installed with "helm upgrade --install".
+# "make up" builds the images and then runs this.
 #
-# Needs: Docker running, the images built (docker compose build), the tools
-# from scripts/install-k8s-tools.sh, and a .env with the passwords and admin
-# token (see .env.example).
+# Needs: Docker running, the images built (docker compose build), kind,
+# kubectl and helm (scripts/install-k8s-tools.sh on a Mac), and a .env with
+# the passwords and admin token (see .env.example).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -22,6 +24,7 @@ NETWORK=toolgate-kind
 # called it experimental since 2020; it is how kind supports custom networks.
 export KIND_EXPERIMENTAL_DOCKER_NETWORK=$NETWORK
 NAMESPACE=toolgate
+RELEASE=toolgate
 IMAGES="toolgate/gateway:dev toolgate/notes-server:dev toolgate/sql-server:dev toolgate/tickets-server:dev toolgate/admin-api:dev"
 CPK_NAME=toolgate-cloud-provider-kind
 CPK_IMAGE=registry.k8s.io/cloud-provider-kind/cloud-controller-manager:v0.12.0@sha256:1b97632e5dfec8f83c7e970cf18cedb9e6b707e272011d712cabf6ab59d323c9
@@ -30,7 +33,7 @@ FRONT_DOOR_IMAGE=alpine/socat:1.8.1.3@sha256:c20bdf9720e300a0bf4995b28f795e45ff7
 FRONT_DOOR_PORT=${FRONT_DOOR_PORT:-8080}
 SECRET_KEYS="POSTGRES_PASSWORD GATEWAY_DB_PASSWORD SQL_READER_DB_PASSWORD ADMIN_DB_PASSWORD ADMIN_TOKEN"
 
-for tool in kind kubectl docker; do
+for tool in kind kubectl helm docker; do
   if ! command -v "$tool" >/dev/null; then
     echo "missing $tool: run scripts/install-k8s-tools.sh first (docker: start Colima)" >&2
     exit 1
@@ -110,15 +113,14 @@ for _ in $(seq 1 60); do
 done
 kubectl wait --for condition=Established --timeout=60s crd/gateways.gateway.networking.k8s.io crd/httproutes.gateway.networking.k8s.io
 
-echo "== settings and secrets"
-kubectl apply -f k8s/apps/00-namespace.yaml
+echo "== namespace, database files and secrets"
+# Made here, not by the chart. Helm keeps a copy of everything a release
+# installs (in the cluster, for "helm rollback"), and the passwords should
+# not be in it. These also have to exist before the chart's pods start.
+kubectl create namespace "$NAMESPACE" --dry-run=client --output yaml | kubectl apply -f -
 # Made from the real files, so there is one copy of each to keep up to date.
 # "create --dry-run | apply" turns create into "create or update".
 kubectl create configmap toolgate-db --namespace "$NAMESPACE" --from-file=db/ \
-  --dry-run=client --output yaml | kubectl apply --server-side --force-conflicts -f -
-# The tool servers have the same names inside the cluster as in Compose, so
-# the Compose version of toolgate.yaml is the right one here too.
-kubectl create configmap gateway-config --namespace "$NAMESPACE" --from-file=toolgate.yaml=toolgate.compose.yaml \
   --dry-run=client --output yaml | kubectl apply --server-side --force-conflicts -f -
 
 # Only the five values the cluster needs go into the Secret, not the whole
@@ -139,12 +141,23 @@ kubectl create secret generic toolgate-secrets --namespace "$NAMESPACE" --from-e
   --dry-run=client --output yaml | kubectl apply --server-side --force-conflicts -f -
 rm -f "$SECRET_FILE"
 
-echo "== apps"
-kubectl apply -f k8s/apps/
+echo "== helm chart"
+# Step 8 made these objects with kubectl apply. Helm refuses to take over
+# objects it didn't make, with an error that doesn't say what to do.
+if kubectl --namespace "$NAMESPACE" get deployment gateway >/dev/null 2>&1; then
+  owner=$(kubectl --namespace "$NAMESPACE" get deployment gateway --output jsonpath='{.metadata.annotations.meta\.helm\.sh/release-name}')
+  if [ "$owner" != "$RELEASE" ]; then
+    echo "this cluster still has ToolGate objects that weren't made by Helm (from Step 8)." >&2
+    echo "Run 'make down' to delete the cluster, then run this again." >&2
+    exit 1
+  fi
+fi
+helm upgrade --install "$RELEASE" charts/toolgate --namespace "$NAMESPACE"
 echo "waiting for everything to be ready (the gateway restarts until admin-api has made the rules tables; that is expected)"
 kubectl --namespace "$NAMESPACE" rollout status statefulset/postgres --timeout=180s
-for deployment in redis notes sql tickets admin-api gateway; do
-  kubectl --namespace "$NAMESPACE" rollout status "deployment/$deployment" --timeout=300s
+# Every Deployment the chart made, tool servers included, whatever their names.
+for deployment in $(kubectl --namespace "$NAMESPACE" get deployments --selector "app.kubernetes.io/instance=$RELEASE" --output name); do
+  kubectl --namespace "$NAMESPACE" rollout status "$deployment" --timeout=300s
 done
 
 echo "== front door"
