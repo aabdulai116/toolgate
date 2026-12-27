@@ -26,6 +26,8 @@ spec:
         app: {{ $server.name }}
         app.kubernetes.io/component: tool-server
         {{- include "toolgate.labels" $ | nindent 8 }}
+      annotations:
+        {{- include "toolgate.imageIdAnnotation" (list $ $server.image) | nindent 8 }}
     spec:
       {{- include "toolgate.podSecurity" $ | nindent 6 }}
       containers:

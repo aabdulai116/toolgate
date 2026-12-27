@@ -29,6 +29,7 @@ spec:
         # tool server list changes, this value changes, so "helm upgrade"
         # replaces the gateway pods (one at a time) and they read the new list.
         checksum/config: {{ include (print $.Template.BasePath "/gateway-config.yaml") . | sha256sum | trunc 16 }}
+        {{- include "toolgate.imageIdAnnotation" (list . .Values.gateway.image) | nindent 8 }}
     spec:
       {{- include "toolgate.podSecurity" . | nindent 6 }}
       containers:

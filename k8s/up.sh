@@ -152,7 +152,17 @@ if kubectl --namespace "$NAMESPACE" get deployment gateway >/dev/null 2>&1; then
     exit 1
   fi
 fi
-helm upgrade --install "$RELEASE" charts/toolgate --namespace "$NAMESPACE"
+# The images keep the same :dev tag when they are rebuilt, so without this
+# a rebuilt image would be loaded into the node but the running pods would
+# keep the old one. Each image's ID goes to the chart, which puts it on the
+# pods that use it; a changed ID makes Helm replace just those pods.
+IMAGE_IDS_FILE=$(mktemp)
+trap 'rm -f "$SECRET_FILE" "$IMAGE_IDS_FILE"' EXIT
+echo "imageIds:" > "$IMAGE_IDS_FILE"
+for image in $IMAGES; do
+  echo "  \"$image\": \"$(docker image inspect "$image" --format '{{.Id}}')\"" >> "$IMAGE_IDS_FILE"
+done
+helm upgrade --install "$RELEASE" charts/toolgate --namespace "$NAMESPACE" --values "$IMAGE_IDS_FILE"
 echo "waiting for everything to be ready (the gateway restarts until admin-api has made the rules tables; that is expected)"
 kubectl --namespace "$NAMESPACE" rollout status statefulset/postgres --timeout=180s
 # Every Deployment the chart made, tool servers included, whatever their names.

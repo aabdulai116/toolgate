@@ -15,6 +15,10 @@ dbFilesConfigMap: toolgate-db
 # Our images are copied into the kind node with "kind load docker-image",
 # not pulled from a registry.
 imagePullPolicy: Never
+# Filled in by k8s/up.sh: the ID of each of our images, by name. A rebuilt
+# image keeps its :dev tag but gets a new ID, and the chart puts the ID on
+# the pods that use it, so "helm upgrade" replaces them.
+imageIds: {}
 
 # The tool servers. For each entry the chart makes a Deployment and a
 # Service, and adds the server to the gateway's settings as

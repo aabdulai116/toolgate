@@ -78,6 +78,16 @@ livenessProbe:
   failureThreshold: 3
 {{- end }}
 
+{{/*
+The pod annotation that changes when an image is rebuilt (see imageIds in
+values.yaml). Call with (list $ "image:tag").
+*/}}
+{{- define "toolgate.imageIdAnnotation" -}}
+{{- $root := index . 0 -}}
+{{- $image := index . 1 -}}
+toolgate/image-id: {{ index $root.Values.imageIds $image | default "" | quote }}
+{{- end }}
+
 {{/* One variable taken from the Secret. Call with (list $ "KEY"). */}}
 {{- define "toolgate.secretEnv" -}}
 {{- $root := index . 0 -}}

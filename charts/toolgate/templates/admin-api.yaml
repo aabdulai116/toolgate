@@ -21,6 +21,8 @@ spec:
       labels:
         app: admin-api
         {{- include "toolgate.labels" . | nindent 8 }}
+      annotations:
+        {{- include "toolgate.imageIdAnnotation" (list . .Values.adminApi.image) | nindent 8 }}
     spec:
       {{- include "toolgate.podSecurity" . | nindent 6 }}
       containers:
