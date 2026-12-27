@@ -168,3 +168,24 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
 - From my Mac's Wi-Fi address, no cluster port answers (Envoy admin, front door, Kubernetes API); `up.sh`'s guard caught a real exposure and deleted the Gateway, before the network fix.
 - No password or the admin token appears in any pod log, in the stored Kubernetes objects or in git.
 - The tool installer refuses a download whose SHA-256 doesn't match (tested with one changed digit). shellcheck finds nothing in the shell scripts. 217 Python tests and 42 admin-api tests pass.
+
+## Step 9: Helm (December 2026)
+
+**What I asked:** Turn the Step 8 YAML into a Helm chart, with the tool servers as a list in `values.yaml`, our own Postgres and Redis templates, a `make up` that starts everything with one command, and the CI job promised in Step 7 that runs the chart on a kind cluster and checks an allowed and a blocked call. I approved deleting `k8s/apps/`, using a second notes-server as the fourth tool server, and adding the new job to the required checks.
+
+**What it got wrong, or what we caught:**
+- Its first gateway template put a checksum of its own file on the gateway pods, which would have made the file depend on itself. It saw this before running it and moved the gateway settings into their own template.
+- `make down` didn't delete the cluster: make runs simple commands without a shell, so the `PATH` it exported didn't help find `kind`. With the cluster still there, cloud-provider-kind was stopped first and left its Envoy container behind, which kept the Docker network from being deleted. Fixed both: the commands set `PATH` themselves, and `make down` removes Envoy containers by their label.
+- Its first chart tests used `--set 'toolServers[0].port=0'`, which replaces the whole list with one half-filled entry, so most cases failed for the wrong reason. It rewrote them to pass a whole list each time, and noted the `--set` trap in `values.yaml`.
+- The bug hunt found that the chart accepted an empty tool server list. `helm upgrade` would report success while the gateway refused to start. It wrote the check first (it failed), then made the chart refuse it.
+- The README said to run `up.sh` again after rebuilding an image, but the pods kept the old image, because it keeps its `:dev` tag (shown by rebuilding notes-server: the node got the new image, the pod didn't change). This was true in Step 8 too. Fixed by giving each image's ID to the chart; a rebuild now replaces only the pods using that image (tested).
+- Its first `k8s/check.sh` threw away the agent keys it created, so I would have had agents with keys nobody had. It now keeps them in `.tools/cluster-keys.env`, readable only by me and ignored by git, and `make down` deletes them.
+- Two git slips, both before pushing: the `k8s/apps/` deletion, already staged, went into the chart commit (it redid the commits), and a stray `git checkout` in a command threw away its own unsaved workflow changes (it applied them again from the same edit script and committed at once).
+
+**How we checked:**
+- On a fresh cluster, `make up` finished in 75 to 93 seconds with all 8 pods Running, and `k8s/check.sh` passed: the reader sees only the notes tools, `notes_search` works, `sql_query` is refused, a wrong key is refused.
+- Added `wiki` to `values.yaml` and ran `helm upgrade`: its Deployment and Service appeared, the gateway's settings listed it, the analyst (given `wiki_*`) saw `wiki_read` and `wiki_search` and `wiki_search` worked, and the reader was refused. `helm rollback` to revision 1 removed it.
+- 52 calls during an upgrade that replaced both gateway pods: 0 failed. A second `make up` with no changes replaced no pods.
+- `helm uninstall` and `make up` again: the Postgres disk was kept and the old keys still worked.
+- None of the five passwords or the token appear in any of Helm's release records. No cluster port answers on my Wi-Fi address.
+- `k8s/check-chart.sh`: lint and 16 refused mistakes. The installer works on macOS and in a Linux x86-64 container, with each checksum matched against two sources. shellcheck and actionlint find nothing (actionlint caught a planted mistake, so it was really checking). 217 Python tests at 84.61% coverage, 20 + 42 Java tests.

@@ -1,0 +1,22 @@
+{{- /*
+The gateway's settings: which tool servers exist and where.
+*/ -}}
+{{- include "toolgate.checkToolServers" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "toolgate.labels" . | nindent 4 }}
+data:
+  # Built from toolServers in values.yaml, so the gateway's list of servers
+  # and the servers the chart runs can't drift apart.
+  toolgate.yaml: |
+    servers:
+    {{- range $server := .Values.toolServers }}
+      - name: {{ $server.name }}
+        url: http://{{ $server.name }}:{{ $server.port | int }}/mcp
+    {{- end }}
+    list_timeout_seconds: {{ .Values.gateway.listTimeoutSeconds }}
+    call_timeout_seconds: {{ .Values.gateway.callTimeoutSeconds }}

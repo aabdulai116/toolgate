@@ -1,6 +1,6 @@
 # ToolGate design
 
-Status: Step 8 of 12. Two Python tool servers, one Java tool server, the gateway and the Java admin API exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log to Postgres. It reads the agent rules from Postgres, where admin-api manages them. GitHub Actions tests every change and publishes the images. The same parts also run on a local kind cluster, with two gateway copies. Sections marked *(planned)* describe parts that are not built yet.
+Status: Step 9 of 12. Two Python tool servers, one Java tool server, the gateway and the Java admin API exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log to Postgres. It reads the agent rules from Postgres, where admin-api manages them. GitHub Actions tests every change and publishes the images. The same parts also run on a local kind cluster, with two gateway copies, installed by a Helm chart; CI starts a kind cluster and calls tools through it on every change. Sections marked *(planned)* describe parts that are not built yet.
 
 ## Problem
 
@@ -133,10 +133,11 @@ When a rate limit changes, the agent's bucket switches to the new limit: time be
 
 ## CI/CD (Step 7)
 
-One workflow, `.github/workflows/ci.yml`, with three jobs:
+One workflow, `.github/workflows/ci.yml`, with four jobs (the kubernetes job came in Step 9):
 
 - **python:** installs `requirements-dev.txt` on Python 3.14.11 (the same as the images), runs `ruff check`, starts the Compose Postgres with passwords made for that run, and runs pytest with `--cov-fail-under=80`.
 - **java:** for each Java project, `./mvnw verify` on Temurin 25.0.5: compiles, runs JUnit (Testcontainers starts its own Postgres), and JaCoCo fails the build under 80% line coverage.
+- **kubernetes:** installs the pinned kind, kubectl and Helm with `scripts/install-k8s-tools.sh`, runs `k8s/check-chart.sh`, writes a throwaway `.env`, runs `make up` (the same command as on a Mac) and then `k8s/check.sh`. Only on failure it prints pods, events and the last log lines. It runs next to the test jobs, not after them, so a broken chart shows up as soon as a broken test.
 - **images:** runs only after both test jobs pass. For each of the five services: build, scan with Trivy, and on pushes to `main` publish to `ghcr.io/<owner>/toolgate-<service>:<commit SHA>`. Pull requests build and scan but never publish.
 
 Choices:
@@ -149,9 +150,9 @@ Choices:
 - **Coverage counts only real code**, every file of it, including files no test imports. Tests themselves aren't counted. Starting coverage: Python 85% (the hand-run `demo_agent.py` has no test), tickets-server 92%, admin-api 94%.
 - **Ruff** runs its default rules except three that ask for shorter one-line forms (merged `with` blocks, `enumerate`, `max()`), which this project writes out step by step on purpose. Two deliberate `except Exception` catches in the gateway carry a `noqa` comment saying why.
 
-## Kubernetes on kind (Step 8)
+## Kubernetes on kind (Steps 8 and 9)
 
-`k8s/apps/` holds one plain YAML file per part, in the `toolgate` namespace. `k8s/up.sh` builds the rest from the real files: the `toolgate-db` ConfigMap from `db/`, the `gateway-config` ConfigMap from `toolgate.compose.yaml` (the services keep their Compose names, so the same list works), and the `toolgate-secrets` Secret from five values in `.env`.
+Everything runs in the `toolgate` namespace. In Step 8 it was one plain YAML file per part; since Step 9 a Helm chart, `charts/toolgate`, makes them (see "The Helm chart" below). `k8s/up.sh` makes the rest from the real files, before it installs the chart: the `toolgate-db` ConfigMap from `db/` and the `toolgate-secrets` Secret from five values in `.env`.
 
 | Part | Kind | Copies | Notes |
 |---|---|---|---|
@@ -164,7 +165,7 @@ Choices:
 - **Same locks as Compose** for our four services: user 10001, read-only files, no Linux capabilities, no privilege escalation, plus the default seccomp profile. Each pod also gets no Kubernetes API token (`automountServiceAccountToken: false`), and `enableServiceLinks: false`, so Kubernetes doesn't add variables like `REDIS_PORT` that can clash with settings programs read.
 - **Probes.** Python services: `/healthz` for readiness and liveness. Java services: Spring Boot's `/actuator/health/liveness` and `/readiness`, with a startup probe allowing 60 seconds. Postgres: `pg_isready` over TCP, so it isn't ready until the first-start scripts finish. Bug found: admin-api's token check only let `/actuator/health` through, so Kubernetes' liveness probe got 401 and kept restarting a healthy admin-api. Fixed by allowing the two probe paths exactly (still GET only, still refusing path tricks), with a test that failed first.
 - **Start order.** Kubernetes has no `depends_on`. The gateway and admin-api exit while Postgres or admin-api's tables aren't there yet, and Kubernetes restarts them until they are: a fresh start shows two to four restarts, then everything is ready in about a minute.
-- **Images** are loaded with `kind load docker-image` and use `imagePullPolicy: Never`, so pods run exactly what was built locally. After rebuilding an image, run `k8s/up.sh` again and restart that Deployment.
+- **Images** are loaded with `kind load docker-image` and use `imagePullPolicy: Never`, so pods run exactly what was built locally. A rebuilt image keeps its `:dev` tag, so in Step 8 the pods kept running the old one until the Deployment was restarted by hand, and the README's "run it again after rebuilding an image" was wrong (checked in Step 9: the new image reached the node, the pod didn't change). Since Step 9, `up.sh` passes each image's ID to the chart, which puts it on the pods that use it, so `make up` after a rebuild replaces exactly those pods.
 
 ### The front door on a Mac
 
@@ -173,6 +174,19 @@ The PRD's plan: Gateway API, served by cloud-provider-kind. Two problems came up
 - **cloud-provider-kind runs as a container** (its official image, pinned by digest), not as a program: on macOS the program needs `sudo`.
 - **Envoy's admin page was open to the local network.** cloud-provider-kind runs each Gateway as an Envoy container and always publishes all its ports, the admin page included, on every address. Colima turned that into a port open on the Mac's Wi-Fi address (checked: HTTP 200 from the LAN address, with the macOS firewall off). Docker's daemon-wide `ip` setting doesn't help, because it only covers Docker's default network (tried, and checked). The fix: the cluster runs on its own Docker network, `toolgate-kind`, created with `com.docker.network.bridge.host_binding_ipv4=127.0.0.1`, so every port published on it binds to 127.0.0.1 only. kind and cloud-provider-kind are pointed at it with `KIND_EXPERIMENTAL_DOCKER_NETWORK`. `up.sh` checks Envoy's published ports after every run and deletes the Gateway if any is open beyond this computer.
 - **The mapped port didn't work.** cloud-provider-kind's own port mapping publishes Envoy's port, but Colima connects to it over IPv6 and Envoy only answers on IPv4, so every call got an empty reply. Instead, a tiny `socat` container (`toolgate-front-door`, read-only, no capabilities, user nobody) listens on `127.0.0.1:8080` and forwards to the Gateway's IPv4 address on the cluster's network.
+
+### The Helm chart (Step 9)
+
+`charts/toolgate` holds the Step 8 YAML as templates, with every setting that differs between parts in `values.yaml`. `make up` runs `docker compose build` and `k8s/up.sh`, which installs it with `helm upgrade --install`, so the same command installs and upgrades. `make down` deletes the cluster and its helper containers.
+
+- **Tool servers are a list.** Each entry in `toolServers` (name, image, port, `python` or `spring`, and optional variables) becomes a Deployment, a Service and a line in the gateway's `toolgate.yaml`, which the chart now builds instead of reading `toolgate.compose.yaml`. The chart sets `PORT` from the entry, so the port in `values.yaml` is the one the program listens on. Adding a server is one entry and `helm upgrade`: tested by adding `wiki` (a second notes-server on port 8004); its tools appeared for an agent allowed `wiki_*` and were refused for the reader, and `helm rollback` removed it again.
+- **The gateway notices a new list.** It reads `toolgate.yaml` once, when it starts, so the gateway's pods carry a checksum of that ConfigMap. A changed list changes the checksum, and `helm upgrade` replaces the two gateway pods one at a time (Kubernetes' default for two copies: one new pod first, then one old pod removed). Tested: 52 calls during such an upgrade, 0 failed. An upgrade with no changes replaces nothing (tested).
+- **Mistakes stop the install.** The chart refuses a tool server list the gateway couldn't use, with a clear message: a bad or repeated name, a name another part already has, a missing image, a bad port, an unknown runtime, or an empty list. `k8s/check-chart.sh` tries each one. The empty list was a bug found in the bug hunt: the chart accepted it, `helm upgrade` reported success, and the gateway would have refused to start.
+- **Secrets stay out of Helm.** Helm keeps every revision's values and objects in the cluster for `helm rollback`, so the passwords never go through it: `up.sh` makes the Secret with kubectl, and the chart only names it. Checked: none of the five values appear in any release record.
+- **Fixed names.** Objects are called `gateway`, `postgres` and so on, not `<release>-gateway`, because the services find each other by those names, as in Compose. So there is one ToolGate per namespace.
+- **Uninstall keeps the data.** `helm uninstall` leaves the Postgres disk (Kubernetes keeps a StatefulSet's disks), the Secret and the `toolgate-db` ConfigMap. Tested: after uninstall and `make up`, the old keys still worked.
+- **Our own Postgres and Redis templates**, from the official images, as the PRD says, instead of Bitnami's charts.
+- **Step 8 leftovers.** Helm won't take over objects that kubectl made. `up.sh` checks for them and says to run `make down` first, instead of Helm's unclear error.
 
 ## Tradeoffs
 
@@ -213,3 +227,7 @@ The PRD's plan: Gateway API, served by cloud-provider-kind. Two problems came up
 - **Step 8:** the cluster runs on its own Docker network that binds published ports to 127.0.0.1, because cloud-provider-kind exposed Envoy's admin page to the local network.
 - **Step 8:** a socat forwarder on `127.0.0.1:8080` instead of cloud-provider-kind's port mapping, which doesn't work with Colima.
 - **Step 8:** admin-api's liveness and readiness probes are reachable without the admin token, like `/actuator/health`.
+- **Step 9:** `k8s/apps/` was deleted once the chart replaced it, so there is one copy of each object's settings. Agreed with Amos.
+- **Step 9:** the in-cluster CI test goes through the same front door as on a Mac (cloud-provider-kind and the localhost forwarder), using `make up` itself, instead of a separate CI-only setup with `kubectl port-forward`.
+- **Step 9:** the fourth tool server for the done check is a second copy of notes-server (`wiki`), not new code; it shows the chart's list works without adding a feature the PRD doesn't ask for. It isn't kept in `values.yaml`. Agreed with Amos.
+- **Step 9:** `scripts/install-k8s-tools.sh` also covers Linux x86-64, so CI installs the same pinned, checksummed tools as a Mac, with no extra third-party actions.

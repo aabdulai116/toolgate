@@ -1,0 +1,86 @@
+# All of ToolGate's settings for Kubernetes, in one place.
+#
+# Passwords and the admin token are not here. k8s/up.sh copies them from .env
+# into the Secret named below before it installs the chart, so they never
+# end up in this file, in Helm's release history or in git.
+
+# Made by k8s/up.sh from .env: POSTGRES_PASSWORD, GATEWAY_DB_PASSWORD,
+# SQL_READER_DB_PASSWORD, ADMIN_DB_PASSWORD and ADMIN_TOKEN.
+secretName: toolgate-secrets
+# Made by k8s/up.sh from the db/ folder: the first-start script and the SQL
+# for the roles and databases. A chart can only read files inside its own
+# folder, and db/ is also used by Docker Compose, so it stays where it is.
+dbFilesConfigMap: toolgate-db
+
+# Our images are copied into the kind node with "kind load docker-image",
+# not pulled from a registry.
+imagePullPolicy: Never
+# Filled in by k8s/up.sh: the ID of each of our images, by name. A rebuilt
+# image keeps its :dev tag but gets a new ID, and the chart puts the ID on
+# the pods that use it, so "helm upgrade" replaces them.
+imageIds: {}
+
+# The tool servers. For each entry the chart makes a Deployment and a
+# Service, and adds the server to the gateway's settings as
+# http://<name>:<port>/mcp. Adding a tool server is one new entry here and
+# then "helm upgrade".
+#
+#   name:     the server's name. The gateway puts it in front of each of the
+#             server's tools (notes + read = notes_read), so it can't contain
+#             "_". Lowercase letters, digits and hyphens.
+#   image:    the image to run.
+#   port:     the port the program listens on.
+#   runtime:  "python" (health check at /healthz) or "spring" (Spring Boot's
+#             liveness and readiness checks, plus a /tmp folder for Tomcat).
+#   secretEnv: names of keys in the Secret to pass in as variables. They are
+#             set before env, so env values can use them as $(NAME).
+#   env:      other variables, as a list of name and value.
+#
+# Change this list here or in your own values file (helm upgrade --values),
+# not with --set: --set 'toolServers[0].port=9000' replaces the whole list
+# with that one half-filled entry.
+toolServers:
+  - name: notes
+    image: toolgate/notes-server:dev
+    port: 8001
+    runtime: python
+  - name: sql
+    image: toolgate/sql-server:dev
+    port: 8002
+    runtime: python
+    secretEnv: [SQL_READER_DB_PASSWORD]
+    env:
+      - name: SQL_DATABASE_URL
+        value: postgresql://sql_reader:$(SQL_READER_DB_PASSWORD)@postgres:5432/shop
+  # Written in Java. The gateway only speaks MCP, so the language makes no
+  # difference to it.
+  - name: tickets
+    image: toolgate/tickets-server:dev
+    port: 8003
+    runtime: spring
+
+gateway:
+  image: toolgate/gateway:dev
+  # Two copies, so calls keep working while one is replaced. Until Step 11
+  # each copy keeps its own rate limit counts; see docs/design.md.
+  replicas: 2
+  # How long to wait for one server's tool list before leaving it out.
+  listTimeoutSeconds: 2
+  # How long to wait for one tool call. sql-server stops its own queries after 2 seconds.
+  callTimeoutSeconds: 10
+
+adminApi:
+  image: toolgate/admin-api:dev
+
+postgres:
+  image: postgres:18.7-alpine3.25@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+  storage: 1Gi
+
+redis:
+  image: redis:8.8.6-alpine@sha256:4b830f6ad71812b89ad3b7763b41db50258020b466deed3be33cfd60b40a0180
+
+# The Gateway API front door. Needs a Gateway API implementation in the
+# cluster; on kind that is cloud-provider-kind, which k8s/up.sh starts.
+frontDoor:
+  enabled: true
+  gatewayClassName: cloud-provider-kind

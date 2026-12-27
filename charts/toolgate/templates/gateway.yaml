@@ -1,0 +1,76 @@
+{{- /*
+The ToolGate gateway, the one part agents talk to. Two copies by default:
+if one pod dies, the other keeps serving while Kubernetes replaces it.
+
+Known gap until Step 11: each copy keeps its own rate limit counts in memory,
+so an agent whose calls land on both copies gets up to about twice its limit.
+See docs/design.md.
+*/ -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: gateway
+    {{- include "toolgate.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.gateway.replicas }}
+  selector:
+    matchLabels:
+      app: gateway
+  template:
+    metadata:
+      labels:
+        app: gateway
+        {{- include "toolgate.labels" . | nindent 8 }}
+      annotations:
+        # The gateway reads its settings once, when it starts. When the
+        # tool server list changes, this value changes, so "helm upgrade"
+        # replaces the gateway pods (one at a time) and they read the new list.
+        checksum/config: {{ include (print $.Template.BasePath "/gateway-config.yaml") . | sha256sum | trunc 16 }}
+        {{- include "toolgate.imageIdAnnotation" (list . .Values.gateway.image) | nindent 8 }}
+    spec:
+      {{- include "toolgate.podSecurity" . | nindent 6 }}
+      containers:
+        - name: gateway
+          image: {{ .Values.gateway.image }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          env:
+            # Programs inside the cluster reach it as gateway:8000.
+            - name: ALLOWED_HOSTS
+              value: gateway
+            {{- include "toolgate.secretEnv" (list . "GATEWAY_DB_PASSWORD") | nindent 12 }}
+            # $(NAME) is filled in by Kubernetes from the variable above.
+            - name: TOOLGATE_DATABASE_URL
+              value: postgresql://toolgate_gateway:$(GATEWAY_DB_PASSWORD)@postgres:5432/toolgate
+          ports:
+            - name: http
+              containerPort: 8000
+          {{- include "toolgate.containerSecurity" . | nindent 10 }}
+          volumeMounts:
+            # The image reads its settings from /config/toolgate.yaml.
+            - name: config
+              mountPath: /config
+              readOnly: true
+          {{- include "toolgate.pythonProbes" . | nindent 10 }}
+      volumes:
+        - name: config
+          configMap:
+            name: gateway-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: gateway
+    {{- include "toolgate.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: gateway
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http

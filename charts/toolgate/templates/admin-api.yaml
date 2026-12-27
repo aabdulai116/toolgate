@@ -1,0 +1,66 @@
+{{- /*
+admin-api, the Java service that manages agents, keys and tool rules.
+Reached from your computer with kubectl port-forward (see the README); it
+gets no route from outside the cluster, because it holds the admin token.
+*/ -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: admin-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: admin-api
+    {{- include "toolgate.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: admin-api
+  template:
+    metadata:
+      labels:
+        app: admin-api
+        {{- include "toolgate.labels" . | nindent 8 }}
+      annotations:
+        {{- include "toolgate.imageIdAnnotation" (list . .Values.adminApi.image) | nindent 8 }}
+    spec:
+      {{- include "toolgate.podSecurity" . | nindent 6 }}
+      containers:
+        - name: admin-api
+          image: {{ .Values.adminApi.image }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          env:
+            - name: ADMIN_DATABASE_URL
+              value: jdbc:postgresql://postgres:5432/toolgate
+            {{- include "toolgate.secretEnv" (list . "ADMIN_DB_PASSWORD") | nindent 12 }}
+            {{- include "toolgate.secretEnv" (list . "ADMIN_TOKEN") | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 8090
+          {{- include "toolgate.containerSecurity" . | nindent 10 }}
+          volumeMounts:
+            # Tomcat, the web server inside Spring Boot, needs a folder to write to.
+            - name: tmp
+              mountPath: /tmp
+          {{- include "toolgate.springProbes" . | nindent 10 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: admin-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: admin-api
+    {{- include "toolgate.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: admin-api
+  ports:
+    - name: http
+      port: 8090
+      targetPort: http

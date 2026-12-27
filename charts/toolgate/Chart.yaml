@@ -1,0 +1,8 @@
+apiVersion: v2
+name: toolgate
+description: ToolGate, a gateway between AI agents and MCP tool servers, with its tool servers, admin-api, Postgres and Redis.
+type: application
+# The chart's own version. Bump it when the templates change.
+version: 0.1.0
+# The images are built locally and loaded into kind with the :dev tag.
+appVersion: "dev"

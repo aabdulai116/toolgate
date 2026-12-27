@@ -4,7 +4,7 @@
 
 ToolGate is a gateway that sits between AI agents and the tool servers they use over MCP (Model Context Protocol). Agents connect to one address instead of to every tool server. The gateway checks each agent's key, shows it only the tools it may use, limits how fast it can call them, and records every call in an audit log.
 
-**Status: work in progress, Step 8 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. GitHub Actions tests every change and publishes the images. It also runs on a local Kubernetes cluster (kind), with two gateway copies. The full plan is in [docs/PRD.md](docs/PRD.md).
+**Status: work in progress, Step 9 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. GitHub Actions tests every change and publishes the images. It also runs on a local Kubernetes cluster (kind), with two gateway copies, installed by a Helm chart with one command, and CI tests it there too. The full plan is in [docs/PRD.md](docs/PRD.md).
 
 <!-- A 2 minute demo video goes here once the project is finished. -->
 
@@ -166,37 +166,59 @@ export DOCKER_HOST=unix://$HOME/.colima/default/docker.sock TESTCONTAINERS_DOCKE
 
 ## Run it on Kubernetes (kind)
 
-The same parts on a local Kubernetes cluster: Postgres as a StatefulSet, everything else as Deployments, and two copies of the gateway. Needs Docker (Colima), the images from `docker compose build`, and a `.env` as above.
+The same parts on a local Kubernetes cluster: Postgres as a StatefulSet, everything else as Deployments, and two copies of the gateway. A Helm chart in [charts/toolgate](charts/toolgate) installs them. Needs Docker (Colima) and a `.env` as above.
 
 ```bash
-scripts/install-k8s-tools.sh
+make tools
+make up
+```
+
+`make tools` downloads kind v0.33.0, kubectl v1.37.4 and Helm v4.3.3 into `.tools/bin` (nothing system-wide) and checks each against a SHA-256 written in the script. `make up` builds the images, creates the cluster, loads the images into it, makes the Secret from `.env`, and installs the chart with `helm upgrade --install`. It can be run again at any time, for example after rebuilding an image.
+
+Then check it from the outside, the way an agent sees it. This adds the agents from `policy.yaml` through admin-api, saves their new keys in `.tools/cluster-keys.env` (readable only by you; git ignores it), and checks that an allowed call works, a blocked call is refused and a wrong key is turned away:
+
+```bash
+k8s/check.sh
+```
+
+The front door is a Gateway API Gateway, run by [cloud-provider-kind](https://github.com/kubernetes-sigs/cloud-provider-kind), reachable only from this computer at `http://localhost:8080/mcp`:
+
+```bash
 export PATH="$PWD/.tools/bin:$PATH"
-docker compose build
-k8s/up.sh
-```
-
-`install-k8s-tools.sh` downloads kind v0.33.0 and kubectl v1.37.4 into `.tools/bin` (nothing system-wide) and checks each against a SHA-256 written in the script. `up.sh` creates the cluster, loads the images, makes the ConfigMaps and the Secret, starts everything and waits for it. It can be run again at any time, for example after rebuilding an image.
-
-The front door is a Gateway API Gateway, run by [cloud-provider-kind](https://github.com/kubernetes-sigs/cloud-provider-kind), reachable only from this computer:
-
-```bash
 kubectl -n toolgate get pods
-TOOLGATE_URL=http://localhost:8080/mcp TOOLGATE_KEY=<reader key> .venv/bin/python gateway/demo_agent.py
+set -a; . .tools/cluster-keys.env; set +a
+TOOLGATE_URL=http://localhost:8080/mcp TOOLGATE_KEY=$TOOLGATE_READER_KEY .venv/bin/python gateway/demo_agent.py
 ```
 
-The cluster has its own database, so add the agents to it through admin-api, which has no route from outside; `kubectl port-forward` connects a port on this computer to it (18090, since Compose may hold 8090):
+admin-api has no route from outside the cluster. To use it, `kubectl port-forward` connects a port on this computer to it (18090, since Compose may hold 8090):
 
 ```bash
 kubectl -n toolgate port-forward svc/admin-api 18090:8090 &
-ADMIN_URL=http://127.0.0.1:18090 .venv/bin/python scripts/seed_agents.py
+set -a; . ./.env; set +a
+curl http://127.0.0.1:18090/agents -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
+
+### Add a tool server
+
+The tool servers are a list in [charts/toolgate/values.yaml](charts/toolgate/values.yaml). The chart makes a Deployment and a Service for each one and adds it to the gateway's settings, then replaces the gateway pods one at a time so they read the new list. For example, a second copy of notes-server named `wiki`:
+
+```yaml
+  - name: wiki
+    image: toolgate/notes-server:dev
+    port: 8004
+    runtime: python
+```
+
+```bash
+helm upgrade toolgate charts/toolgate -n toolgate
+```
+
+Its tools show up as `wiki_read` and `wiki_search` to agents allowed `wiki_*` (set with `PUT /agents/<name>/tools`). `helm rollback toolgate <revision> -n toolgate` goes back to an earlier version, and `helm history toolgate -n toolgate` lists them. `k8s/check-chart.sh` checks the chart without a cluster, including that it refuses a broken list.
 
 To remove the cluster and its helpers:
 
 ```bash
-kind delete cluster --name toolgate
-docker rm -f toolgate-cloud-provider-kind toolgate-front-door
-docker network rm toolgate-kind
+make down
 ```
 
 Known gap until Step 11: each gateway copy keeps its own rate limit counts, so an agent whose calls are spread over both copies gets up to twice its limit.
@@ -207,7 +229,8 @@ Known gap until Step 11: each gateway copy keeps its own rate limit counts, so a
 
 1. **Python:** ruff, then all pytest tests against Postgres, failing under 80% coverage.
 2. **Java:** `./mvnw verify` for tickets-server and admin-api, failing under 80% coverage.
-3. **Images**, only once both pass: builds the five images and scans each with [Trivy](https://trivy.dev), failing on any critical security hole that has a fix. On `main` it then publishes them to GitHub Container Registry as `ghcr.io/aabdulai116/toolgate-<service>:<commit>`.
+3. **Kubernetes:** checks the chart, runs `make up` on a kind cluster inside the runner, then `k8s/check.sh`: an allowed call through the front door works, a blocked one is refused, and a wrong key is turned away.
+4. **Images**, only once Python and Java pass: builds the five images and scans each with [Trivy](https://trivy.dev), failing on any critical security hole that has a fix. On `main` it then publishes them to GitHub Container Registry as `ghcr.io/aabdulai116/toolgate-<service>:<commit>`.
 
 Every action is pinned to a full commit SHA.
 

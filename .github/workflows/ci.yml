@@ -51,15 +51,7 @@ jobs:
       # The tests use the same Postgres, built by the same db/init.sh, as
       # docker-compose.yml. The passwords exist only for this run.
       - name: Make a .env for this run
-        run: |
-          python - <<'EOF'
-          import secrets
-          from pathlib import Path
-          lines = [f"ADMIN_TOKEN={secrets.token_hex(32)}"]
-          for name in ["POSTGRES_PASSWORD", "GATEWAY_DB_PASSWORD", "SQL_READER_DB_PASSWORD", "ADMIN_DB_PASSWORD"]:
-              lines.append(f"{name}={secrets.token_hex(24)}")
-          Path(".env").write_text("\n".join(lines) + "\n")
-          EOF
+        run: scripts/make-test-env.sh
 
       - name: Start Postgres
         run: docker compose up -d --wait postgres
@@ -95,6 +87,66 @@ jobs:
       # 80% line coverage.
       - name: Build and test
         run: ./mvnw -B verify
+
+  # The test Step 7 promised: start a real Kubernetes cluster (kind) inside
+  # the runner, install the Helm chart the same way "make up" does, and call
+  # tools through the front door as an agent would. Runs next to the other
+  # jobs, not after them, so a broken chart shows up as early as a broken test.
+  kubernetes:
+    name: Kubernetes (kind, Helm)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # For scripts/seed_agents.py and gateway/demo_agent.py, which
+      # k8s/check.sh uses to act as an agent.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python packages
+        run: pip install -r requirements.txt
+
+      # kind, kubectl and Helm at the same versions as on a Mac, each checked
+      # against a SHA-256 written in the script.
+      - name: Install kind, kubectl and Helm
+        run: scripts/install-k8s-tools.sh
+
+      - name: Check the chart
+        run: k8s/check-chart.sh
+
+      - name: Make a .env for this run
+        run: scripts/make-test-env.sh
+
+      # Builds the five images, creates the cluster, loads the images into
+      # it, starts cloud-provider-kind and installs the chart.
+      - name: make up
+        run: make up
+
+      - name: Call tools through the cluster
+        env:
+          PYTHON: python
+        run: k8s/check.sh
+
+      # Only when something failed: what the cluster looked like. Pod
+      # descriptions name the Secret's keys but never show their values.
+      - name: Show the cluster's state
+        if: failure()
+        run: |
+          export PATH="$PWD/.tools/bin:$PATH"
+          kubectl get pods,services,gateways,httproutes --namespace toolgate --output wide || true
+          kubectl describe pods --namespace toolgate || true
+          kubectl get events --namespace toolgate --sort-by .lastTimestamp || true
+          for deployment in $(kubectl get deployments --namespace toolgate --output name); do
+            echo "== logs of $deployment"
+            kubectl logs --namespace toolgate "$deployment" --all-containers --tail 50 || true
+          done
+          docker ps --all
 
   images:
     name: Image ${{ matrix.service }}
