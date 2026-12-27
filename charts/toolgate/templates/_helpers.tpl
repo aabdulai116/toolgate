@@ -94,6 +94,10 @@ Stops "helm install" and "helm upgrade" with a clear message when the
 toolServers list has a mistake, instead of letting the gateway fail later.
 */}}
 {{- define "toolgate.checkToolServers" -}}
+{{- /* The gateway refuses to start with no tool servers, and "helm upgrade" would still report success. */ -}}
+{{- if not (and (kindIs "slice" .Values.toolServers) (gt (len .Values.toolServers) 0)) -}}
+{{- fail "toolServers must list at least one tool server" -}}
+{{- end -}}
 {{- $seen := dict -}}
 {{- $reserved := list "gateway" "admin-api" "postgres" "redis" -}}
 {{- range $index, $server := .Values.toolServers -}}

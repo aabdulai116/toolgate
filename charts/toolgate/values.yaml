@@ -31,6 +31,10 @@ imagePullPolicy: Never
 #   secretEnv: names of keys in the Secret to pass in as variables. They are
 #             set before env, so env values can use them as $(NAME).
 #   env:      other variables, as a list of name and value.
+#
+# Change this list here or in your own values file (helm upgrade --values),
+# not with --set: --set 'toolServers[0].port=9000' replaces the whole list
+# with that one half-filled entry.
 toolServers:
   - name: notes
     image: toolgate/notes-server:dev
