@@ -1,0 +1,88 @@
+{{- /*
+One Deployment and one Service for each entry in toolServers. Only the
+gateway calls the tool servers, through these Services, so none of them gets
+a route from outside the cluster.
+*/ -}}
+{{- include "toolgate.checkToolServers" . }}
+{{- range $server := .Values.toolServers }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $server.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    app: {{ $server.name }}
+    app.kubernetes.io/component: tool-server
+    {{- include "toolgate.labels" $ | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: {{ $server.name }}
+  template:
+    metadata:
+      labels:
+        app: {{ $server.name }}
+        app.kubernetes.io/component: tool-server
+        {{- include "toolgate.labels" $ | nindent 8 }}
+    spec:
+      {{- include "toolgate.podSecurity" $ | nindent 6 }}
+      containers:
+        - name: {{ $server.name }}
+          image: {{ $server.image }}
+          imagePullPolicy: {{ $.Values.imagePullPolicy }}
+          env:
+            # Every image reads its port from PORT, so the port in
+            # values.yaml is the one the program really listens on.
+            - name: PORT
+              value: {{ $server.port | int | quote }}
+            # The gateway calls it as <name>:<port>, so that Host header
+            # must be accepted. (The Python servers check it; Spring Boot
+            # ignores the variable.)
+            - name: ALLOWED_HOSTS
+              value: {{ $server.name }}
+            {{- range $key := $server.secretEnv }}
+            {{- include "toolgate.secretEnv" (list $ $key) | nindent 12 }}
+            {{- end }}
+            {{- range $variable := $server.env }}
+            - name: {{ $variable.name }}
+              value: {{ $variable.value | toString | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ $server.port | int }}
+          {{- include "toolgate.containerSecurity" $ | nindent 10 }}
+          {{- if eq $server.runtime "spring" }}
+          volumeMounts:
+            # Tomcat, the web server inside Spring Boot, needs a folder to write to.
+            - name: tmp
+              mountPath: /tmp
+          {{- include "toolgate.springProbes" $ | nindent 10 }}
+          {{- else }}
+          {{- include "toolgate.pythonProbes" $ | nindent 10 }}
+          {{- end }}
+      {{- if eq $server.runtime "spring" }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $server.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    app: {{ $server.name }}
+    {{- include "toolgate.labels" $ | nindent 4 }}
+spec:
+  selector:
+    app: {{ $server.name }}
+  ports:
+    - name: http
+      port: {{ $server.port | int }}
+      targetPort: http
+{{- end }}

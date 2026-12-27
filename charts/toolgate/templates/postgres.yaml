@@ -1,0 +1,104 @@
+{{- /*
+Postgres, from the official image, as a StatefulSet: its pod keeps the same
+name and the same disk when it's replaced, which a database needs.
+On its first start with an empty disk, db/init.sh makes the roles and the
+two databases, exactly as in Docker Compose. k8s/up.sh puts db/ into the
+ConfigMap named by dbFilesConfigMap, and the passwords into the Secret.
+*/ -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: postgres
+    {{- include "toolgate.labels" . | nindent 4 }}
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+        {{- include "toolgate.labels" . | nindent 8 }}
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          # The official image starts as root to set up the data folder, then
+          # runs Postgres as its own postgres user, as in Docker Compose.
+          image: {{ .Values.postgres.image }}
+          env:
+            {{- include "toolgate.secretEnv" (list . "POSTGRES_PASSWORD") | nindent 12 }}
+            {{- include "toolgate.secretEnv" (list . "GATEWAY_DB_PASSWORD") | nindent 12 }}
+            {{- include "toolgate.secretEnv" (list . "SQL_READER_DB_PASSWORD") | nindent 12 }}
+            {{- include "toolgate.secretEnv" (list . "ADMIN_DB_PASSWORD") | nindent 12 }}
+          ports:
+            - name: postgres
+              containerPort: 5432
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+            - name: db-files
+              mountPath: /toolgate-db
+              readOnly: true
+            - name: init-script
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+          # Over TCP on purpose: while the first-start scripts run, Postgres
+          # only listens on a local socket, so it isn't ready until they finish.
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+            periodSeconds: 3
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+            # Long enough for the first-start scripts.
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 6
+      volumes:
+        - name: db-files
+          configMap:
+            name: {{ .Values.dbFilesConfigMap }}
+        - name: init-script
+          configMap:
+            name: {{ .Values.dbFilesConfigMap }}
+            items:
+              - key: init.sh
+                path: init.sh
+            defaultMode: 0555
+  # Each pod gets its own disk, kept when the pod is replaced, and also kept
+  # by "helm uninstall". kind's default storage keeps it in a folder on the node.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: {{ .Values.postgres.storage }}
+---
+# The fixed address postgres:5432. "Headless" (no clusterIP): the name leads
+# straight to the pod, which is what a StatefulSet expects.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: postgres
+    {{- include "toolgate.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres

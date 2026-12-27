@@ -1,0 +1,127 @@
+{{/*
+Shared pieces, written once so every part gets the same settings.
+*/}}
+
+{{/* Labels on every object, so "kubectl get all -l app.kubernetes.io/instance=<release>" finds them all. */}}
+{{- define "toolgate.labels" -}}
+app.kubernetes.io/part-of: toolgate
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
+{{- end }}
+
+{{/*
+Pod settings for our own images: run as the unprivileged user the images
+create (uid 10001), never as root. Kubernetes would otherwise put variables
+like NOTES_PORT into every pod, one set per Service; nothing uses them, and
+REDIS_PORT or POSTGRES_PORT can clash with settings the programs read. No
+pod talks to the Kubernetes API, so none gets a token for it.
+*/}}
+{{- define "toolgate.podSecurity" -}}
+enableServiceLinks: false
+automountServiceAccountToken: false
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+{{- end }}
+
+{{/* The same container locks as in docker-compose.yml. */}}
+{{- define "toolgate.containerSecurity" -}}
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+{{- end }}
+
+{{/* Health checks for the Python programs, at their /healthz address. */}}
+{{- define "toolgate.pythonProbes" -}}
+readinessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 3
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 10
+  failureThreshold: 3
+{{- end }}
+
+{{/*
+Health checks for the Spring Boot programs. Spring Boot turns these two
+addresses on by itself when it sees it runs on Kubernetes. Liveness: is the
+program working at all. Readiness: should it get traffic right now.
+*/}}
+{{- define "toolgate.springProbes" -}}
+startupProbe:
+  httpGet:
+    path: /actuator/health/liveness
+    port: http
+  # Up to 60 seconds to start; the probes below begin after that.
+  periodSeconds: 2
+  failureThreshold: 30
+readinessProbe:
+  httpGet:
+    path: /actuator/health/readiness
+    port: http
+  periodSeconds: 3
+livenessProbe:
+  httpGet:
+    path: /actuator/health/liveness
+    port: http
+  periodSeconds: 10
+  failureThreshold: 3
+{{- end }}
+
+{{/* One variable taken from the Secret. Call with (list $ "KEY"). */}}
+{{- define "toolgate.secretEnv" -}}
+{{- $root := index . 0 -}}
+{{- $key := index . 1 -}}
+- name: {{ $key }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ $root.Values.secretName }}
+      key: {{ $key }}
+{{- end }}
+
+{{/*
+Stops "helm install" and "helm upgrade" with a clear message when the
+toolServers list has a mistake, instead of letting the gateway fail later.
+*/}}
+{{- define "toolgate.checkToolServers" -}}
+{{- $seen := dict -}}
+{{- $reserved := list "gateway" "admin-api" "postgres" "redis" -}}
+{{- range $index, $server := .Values.toolServers -}}
+{{- if not (kindIs "map" $server) -}}
+{{- fail (printf "toolServers[%d] must be a mapping with name, image, port and runtime" $index) -}}
+{{- end -}}
+{{- $name := toString (default "" $server.name) -}}
+{{- /* Same rule as the gateway's (gateway/gateway_config.py). It also has to be a valid Service name, which allows at most 63 characters and no hyphen at the end. */ -}}
+{{- if or (not (regexMatch "^[a-z][a-z0-9-]*$" $name)) (hasSuffix "-" $name) (gt (len $name) 63) -}}
+{{- fail (printf "toolServers[%d].name must start with a lowercase letter, use only lowercase letters, digits and hyphens, not end with a hyphen, and be at most 63 characters; got %q" $index $name) -}}
+{{- end -}}
+{{- if hasKey $seen $name -}}
+{{- fail (printf "toolServers: the name %q is used more than once" $name) -}}
+{{- end -}}
+{{- if has $name $reserved -}}
+{{- fail (printf "toolServers[%d].name %q is taken by another part of ToolGate" $index $name) -}}
+{{- end -}}
+{{- $_ := set $seen $name true -}}
+{{- if not $server.image -}}
+{{- fail (printf "toolServers[%d] (%s) needs an image" $index $name) -}}
+{{- end -}}
+{{- /* Checked as text: values from a file arrive as decimals, from --set as whole numbers. */ -}}
+{{- $port := toString (default "" $server.port) -}}
+{{- if or (not (regexMatch "^[1-9][0-9]{0,4}$" $port)) (gt (atoi $port) 65535) -}}
+{{- fail (printf "toolServers[%d] (%s) needs a port number from 1 to 65535, got %q" $index $name $port) -}}
+{{- end -}}
+{{- if not (has $server.runtime (list "python" "spring")) -}}
+{{- fail (printf "toolServers[%d] (%s) runtime must be python or spring, got %v" $index $name $server.runtime) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
