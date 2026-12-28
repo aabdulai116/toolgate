@@ -203,6 +203,7 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
 - Its `promtool` run failed at first because the container's files were read-only and promtool needs a scratch folder; it added a small in-memory `/tmp`.
 - It wrote "about 2.5 GB of memory" in the README before measuring; measured, the cluster with monitoring used about 3 GB, and the README says that now.
 - It didn't watch disk space closely enough: the monitoring images filled the Mac to 466 MB free before it stopped and asked. With my OK it removed unused Docker images and build cache and ran `fstrim` in the Colima VM, which shrank Colima's disk file from 17 GB to 7.7 GB (9.8 GB free after).
+- The pull request's Kubernetes job failed after 29 seconds: promtool, running as another user, couldn't read the folder `mktemp -d` makes, which only its owner can open. On my Mac, Colima's file sharing hides permissions, so every local run passed. It reproduced the error in Colima's Linux VM, made the folder readable (it holds only the rules and their tests), and checked the fix there before pushing again.
 - The fresh clone showed that `k8s/check.sh` and `k8s/check-chart.sh` fail with "No such file" when the README's `.venv` isn't made yet. They now say what to run.
 
 **How we checked:**

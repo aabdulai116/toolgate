@@ -107,6 +107,10 @@ with open(sys.argv[2], "w") as out:
     yaml.safe_dump(rules, out)
 PYTHON_END
 cp k8s/alert-rules-test.yaml "$WORK/"
+# mktemp -d makes a folder only its owner can open, and promtool runs as
+# another user (65534). On Linux that user can't read it; Colima on a Mac
+# hides this. The folder holds only the rendered rules and their tests.
+chmod -R a+rX "$WORK"
 promtool() {
   docker run --rm --network none --read-only --tmpfs /tmp:size=64m --user 65534:65534 \
     --volume "$PWD/$WORK:/rules:ro" --workdir /rules --entrypoint promtool "$PROMETHEUS_IMAGE" "$@"
