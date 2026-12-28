@@ -4,7 +4,7 @@
 
 ToolGate is a gateway that sits between AI agents and the tool servers they use over MCP (Model Context Protocol). Agents connect to one address instead of to every tool server. The gateway checks each agent's key, shows it only the tools it may use, limits how fast it can call them, and records every call in an audit log.
 
-**Status: work in progress, Step 9 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. GitHub Actions tests every change and publishes the images. It also runs on a local Kubernetes cluster (kind), with two gateway copies, installed by a Helm chart with one command, and CI tests it there too. The full plan is in [docs/PRD.md](docs/PRD.md).
+**Status: work in progress, Step 10 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. GitHub Actions tests every change and publishes the images. It also runs on a local Kubernetes cluster (kind), with two gateway copies, installed by a Helm chart with one command, and CI tests it there too. On the cluster, Prometheus collects the gateway's and the Java services' numbers, a Grafana dashboard shows them, and two alerts with a runbook cover slow and failing calls. The full plan is in [docs/PRD.md](docs/PRD.md).
 
 <!-- A 2 minute demo video goes here once the project is finished. -->
 
@@ -23,7 +23,7 @@ flowchart LR
     sql --> shop[("Postgres<br/>shop data, read only")]
 ```
 
-Each box runs in its own Docker container, started together by [docker-compose.yml](docker-compose.yml). Only the gateway and admin-api are reachable from outside, and only from this computer; the tool servers can only be reached by the gateway. Redis runs too, but nothing uses it until Step 11.
+Each box runs in its own Docker container, started together by [docker-compose.yml](docker-compose.yml). Only the gateway and admin-api are reachable from outside, and only from this computer; the tool servers can only be reached by the gateway. The gateway, tickets-server and admin-api also serve their numbers for Prometheus (and the Java ones their health checks) on a second port that isn't published: 9000, 9003 and 9090. Redis runs too, but nothing uses it until Step 11.
 
 The agent sees each tool with its server's name in front: `notes_search`, `notes_read`, `sql_list_tables`, `sql_query`, `tickets_search` and `tickets_get`. Which of those it sees depends on its key.
 
@@ -173,9 +173,11 @@ make tools
 make up
 ```
 
-`make tools` downloads kind v0.33.0, kubectl v1.37.4 and Helm v4.3.3 into `.tools/bin` (nothing system-wide) and checks each against a SHA-256 written in the script. `make up` builds the images, creates the cluster, loads the images into it, makes the Secret from `.env`, and installs the chart with `helm upgrade --install`. It can be run again at any time, for example after rebuilding an image.
+`make tools` downloads kind v0.33.0, kubectl v1.37.4 and Helm v4.3.3 into `.tools/bin` (nothing system-wide) and checks each against a SHA-256 written in the script. `make up` builds the images, creates the cluster, loads the images into it, makes the Secrets from `.env`, installs Prometheus, Grafana and Alertmanager (next section), and installs the chart with `helm upgrade --install`. It can be run again at any time, for example after rebuilding an image.
 
-Then check it from the outside, the way an agent sees it. This adds the agents from `policy.yaml` through admin-api, saves their new keys in `.tools/cluster-keys.env` (readable only by you; git ignores it), and checks that an allowed call works, a blocked call is refused and a wrong key is turned away:
+The cluster with its monitoring used about 3 GB of Docker's memory when measured. With Colima's 6 GB, stop the Compose stack first (`docker compose stop`; `docker compose start` brings it back with its data).
+
+Then check it from the outside, the way an agent sees it. This adds the agents from `policy.yaml` through admin-api, saves their new keys in `.tools/cluster-keys.env` (readable only by you; git ignores it), and checks that an allowed call works, a blocked call is refused and a wrong key is turned away. Then it asks Prometheus whether it collects from the gateway, admin-api and tickets-server, counted those calls and has both alerts:
 
 ```bash
 k8s/check.sh
@@ -215,6 +217,42 @@ helm upgrade toolgate charts/toolgate -n toolgate
 
 Its tools show up as `wiki_read` and `wiki_search` to agents allowed `wiki_*` (set with `PUT /agents/<name>/tools`). `helm rollback toolgate <revision> -n toolgate` goes back to an earlier version, and `helm history toolgate -n toolgate` lists them. `k8s/check-chart.sh` checks the chart without a cluster, including that it refuses a broken list.
 
+### Watch it: Prometheus, Grafana and alerts
+
+`make up` installs [kube-prometheus-stack](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack) 96.11.1 in the `monitoring` namespace, with the parts ToolGate doesn't use turned off ([k8s/monitoring-values.yaml](k8s/monitoring-values.yaml)). The chart file is checked against a SHA-256 and every image is pinned by digest. ToolGate's chart adds what Prometheus should collect and the two alerts ([templates/monitoring.yaml](charts/toolgate/templates/monitoring.yaml)), and the dashboard is [dashboards/toolgate.json](dashboards/toolgate.json).
+
+The gateway counts, on port 9000 at `/metrics`:
+
+| Metric | Labels | What it counts |
+|---|---|---|
+| `toolgate_tool_calls_total` | agent, tool, outcome | Tool calls: allowed, blocked or error. Names the gateway doesn't know are counted as `unknown`. |
+| `toolgate_tool_call_duration_seconds` | tool | How long calls sent to a tool server took (a histogram). |
+| `toolgate_blocked_calls_total` | reason | Refusals: `not_permitted`, `rate_limited`, `bad_key`. |
+| `toolgate_upstream_errors_total` | server, kind | Forwarded calls that failed: `unavailable`, `timeout`, `rejected`, `tool_error`. |
+
+Open Grafana (user `admin`, password `GRAFANA_ADMIN_PASSWORD` from `.env`), then the **ToolGate** dashboard:
+
+```bash
+kubectl -n monitoring port-forward svc/monitoring-grafana 3000:80
+```
+
+Send steady traffic so the panels move (keys from `k8s/check.sh`):
+
+```bash
+.venv/bin/python scripts/traffic.py --minutes 10
+```
+
+![The ToolGate dashboard while sql-server was down](docs/screenshots/step10-dashboard-sql-down.png)
+
+The two alerts: **ToolGateSlowCalls** (p99 above 500 ms for 2 minutes) and **ToolGateFailingCalls** (more than 5% of forwarded calls failing for 2 minutes). `k8s/check-chart.sh` tests both with Prometheus's `promtool` against made-up numbers. See them firing at http://localhost:9093 after `kubectl -n monitoring port-forward svc/monitoring-kube-prometheus-alertmanager 9093:9093`. What to do when one fires is in [docs/runbook.md](docs/runbook.md). To try it, turn sql-server off while the traffic runs, and back on after the alert fires:
+
+```bash
+kubectl -n toolgate scale deployment sql --replicas=0
+kubectl -n toolgate scale deployment sql --replicas=1
+```
+
+That drill's write-up is [docs/postmortems/2026-12-28-sql-server-down.md](docs/postmortems/2026-12-28-sql-server-down.md). Alertmanager isn't connected to email or chat, so alerts show only on its page.
+
 To remove the cluster and its helpers:
 
 ```bash
@@ -229,7 +267,7 @@ Known gap until Step 11: each gateway copy keeps its own rate limit counts, so a
 
 1. **Python:** ruff, then all pytest tests against Postgres, failing under 80% coverage.
 2. **Java:** `./mvnw verify` for tickets-server and admin-api, failing under 80% coverage.
-3. **Kubernetes:** checks the chart, runs `make up` on a kind cluster inside the runner, then `k8s/check.sh`: an allowed call through the front door works, a blocked one is refused, and a wrong key is turned away.
+3. **Kubernetes:** checks the chart and tests the alert rules, runs `make up` on a kind cluster inside the runner, then `k8s/check.sh`: an allowed call through the front door works, a blocked one is refused, a wrong key is turned away, and Prometheus collects all of it and has both alerts.
 4. **Images**, only once Python and Java pass: builds the five images and scans each with [Trivy](https://trivy.dev), failing on any critical security hole that has a fix. On `main` it then publishes them to GitHub Container Registry as `ghcr.io/aabdulai116/toolgate-<service>:<commit>`.
 
 Every action is pinned to a full commit SHA.
@@ -238,4 +276,6 @@ Every action is pinned to a full commit SHA.
 
 - [docs/PRD.md](docs/PRD.md): the plan, in 12 steps.
 - [docs/design.md](docs/design.md): how it works and why, plus the tradeoffs.
+- [docs/runbook.md](docs/runbook.md): what to do when an alert fires.
+- [docs/postmortems/](docs/postmortems/): write-ups of incidents and drills.
 - [docs/ai-log.md](docs/ai-log.md): how I used an AI coding assistant, what it got wrong, and how I checked its work.
