@@ -3,7 +3,6 @@ package dev.toolgate.admin;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.util.Set;
 
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
@@ -14,19 +13,14 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 /**
- * Every request needs "Authorization: Bearer <ADMIN_TOKEN>", except the
- * health checks, which Docker and Kubernetes call without a token.
+ * Every request on the admin port needs "Authorization: Bearer <ADMIN_TOKEN>".
+ * The health checks and Prometheus use the separate management port, which
+ * this filter doesn't cover (see application.properties).
  */
 @Component
 public class AdminTokenFilter extends OncePerRequestFilter {
 
 	static final int MIN_TOKEN_LENGTH = 32;
-	// The overall check (Docker Compose) and the two Kubernetes probes. Each
-	// answers only "UP" or "DOWN".
-	static final Set<String> HEALTH_PATHS = Set.of(
-			"/actuator/health",
-			"/actuator/health/liveness",
-			"/actuator/health/readiness");
 	private static final String BEARER = "Bearer ";
 
 	private final byte[] tokenHash;
@@ -37,13 +31,6 @@ public class AdminTokenFilter extends OncePerRequestFilter {
 			throw new IllegalStateException("ADMIN_TOKEN must be set to at least " + MIN_TOKEN_LENGTH + " characters (see .env.example)");
 		}
 		this.tokenHash = sha256(adminToken);
-	}
-
-	@Override
-	protected boolean shouldNotFilter(HttpServletRequest request) {
-		// Exact match on the path as sent. A looser test, like startsWith,
-		// would let "/actuator/health/../../agents" through without a token.
-		return HEALTH_PATHS.contains(request.getRequestURI()) && "GET".equals(request.getMethod());
 	}
 
 	@Override

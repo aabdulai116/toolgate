@@ -117,18 +117,23 @@ jobs:
       - name: Install kind, kubectl and Helm
         run: scripts/install-k8s-tools.sh
 
+      # Also tests the two alert rules with promtool, from the pinned
+      # Prometheus image.
       - name: Check the chart
+        env:
+          PYTHON: python
         run: k8s/check-chart.sh
 
       - name: Make a .env for this run
         run: scripts/make-test-env.sh
 
       # Builds the five images, creates the cluster, loads the images into
-      # it, starts cloud-provider-kind and installs the chart.
+      # it, starts cloud-provider-kind, installs Prometheus, Grafana and
+      # Alertmanager, and installs the chart.
       - name: make up
         run: make up
 
-      - name: Call tools through the cluster
+      - name: Call tools through the cluster and check Prometheus
         env:
           PYTHON: python
         run: k8s/check.sh
@@ -146,6 +151,10 @@ jobs:
             echo "== logs of $deployment"
             kubectl logs --namespace toolgate "$deployment" --all-containers --tail 50 || true
           done
+          kubectl get pods,servicemonitors,prometheusrules --namespace monitoring --output wide || true
+          kubectl get servicemonitors,prometheusrules --namespace toolgate || true
+          kubectl get events --namespace monitoring --sort-by .lastTimestamp || true
+          kubectl logs --namespace monitoring deployment/monitoring-kube-prometheus-operator --tail 50 || true
           docker ps --all
 
   images:

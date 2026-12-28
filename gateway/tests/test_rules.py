@@ -6,6 +6,7 @@ import psycopg
 import pytest
 from audit_log import AuditLog
 from auth import AgentKeyMiddleware
+from metrics import GatewayMetrics
 from policy import hash_key
 from rules import DEFAULT_REFRESH_SECONDS, RulesError, RulesStore, read_rules, refresh_seconds_from_setting
 
@@ -169,7 +170,7 @@ async def test_turned_off_key_is_refused_after_the_next_refresh(audit_database_u
     store = RulesStore(audit_database_url)
     store.load_now()
     audit_log = AuditLog(audit_database_url)
-    middleware = AgentKeyMiddleware(None, store.current, audit_log)
+    middleware = AgentKeyMiddleware(None, store.current, audit_log, GatewayMetrics())
     try:
         assert await call_through_middleware(middleware, READER_KEY) == 200
 

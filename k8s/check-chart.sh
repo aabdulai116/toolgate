@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 # Checks the Helm chart without a cluster: it lints, it renders with the
-# default values, and it refuses tool server lists with mistakes, each with
-# its own message. Runs in CI before the cluster starts; you can run it too.
+# default values, it refuses tool server lists with mistakes, each with its
+# own message, and it tests the alert rules with promtool. Runs in CI before
+# the cluster starts; you can run it too (Docker must be running).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 export PATH="$PWD/.tools/bin:$PATH"
 CHART=charts/toolgate
+PYTHON=${PYTHON:-.venv/bin/python}
+if ! command -v "$PYTHON" >/dev/null; then
+  echo "missing $PYTHON: make the Python environment first (python3 -m venv .venv; .venv/bin/pip install -r requirements-dev.txt; see README)" >&2
+  exit 1
+fi
+# The same Prometheus image the cluster runs (k8s/monitoring-values.yaml).
+PROMETHEUS_IMAGE=quay.io/prometheus/prometheus:v3.17.0-distroless@sha256:733d21052814f68f8d65a336342f7f6e946a9c0575cf5a61da8a5f81dec9dba7
 
 failures=0
 pass() { echo "PASS  $1"; }
@@ -24,7 +32,10 @@ else
   fail "doesn't render with the default values"
 fi
 
-WORK=$(mktemp -d)
+# Inside the project, not /tmp: Colima only shares your home folder with
+# Docker, and promtool reads these files from a container.
+mkdir -p .tools/tmp
+WORK=$(mktemp -d .tools/tmp/check-chart.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 
 # Each case gives a whole toolServers list in a values file. (--set
@@ -68,11 +79,54 @@ expect_refused "port 0" "needs a port number" "$(server notes img 0 python)"
 expect_refused "port 70000" "needs a port number" "$(server notes img 70000 python)"
 expect_refused "a port with decimals" "needs a port number" "$(server notes img 8001.5 python)"
 expect_refused "a port that isn't a number" "needs a port number" "$(server notes img http python)"
+expect_refused "the metrics port" "it is metricsPort" "$(server notes img 9000 python)"
 expect_refused "a missing port" "needs a port number" "  - {name: notes, image: img, runtime: python}"
 expect_refused "an unknown runtime" "runtime must be python or spring" "$(server notes img 8001 node)"
 expect_refused "an entry that isn't a mapping" "must be a mapping" "  - notes"
 # The gateway won't start with no tool servers, so the chart must not install that.
 expect_refused "an empty list" "at least one tool server" "  []"
+
+# The alert rules, as the chart renders them, against the made-up numbers in
+# k8s/alert-rules-test.yaml. promtool wants a plain rules file, so the
+# "groups" part is taken out of the PrometheusRule object first.
+helm template toolgate "$CHART" --namespace toolgate --show-only templates/monitoring.yaml > "$WORK/monitoring.yaml"
+"$PYTHON" - "$WORK/monitoring.yaml" "$WORK/rules.yaml" <<'PYTHON_END'
+import sys
+
+import yaml
+
+with open(sys.argv[1]) as rendered:
+    documents = list(yaml.safe_load_all(rendered))
+rules = None
+for document in documents:
+    if document and document.get("kind") == "PrometheusRule":
+        rules = document["spec"]
+if rules is None:
+    raise SystemExit("no PrometheusRule in the rendered chart")
+with open(sys.argv[2], "w") as out:
+    yaml.safe_dump(rules, out)
+PYTHON_END
+cp k8s/alert-rules-test.yaml "$WORK/"
+# mktemp -d makes a folder only its owner can open, and promtool runs as
+# another user (65534). On Linux that user can't read it; Colima on a Mac
+# hides this. The folder holds only the rendered rules and their tests.
+chmod -R a+rX "$WORK"
+promtool() {
+  docker run --rm --network none --read-only --tmpfs /tmp:size=64m --user 65534:65534 \
+    --volume "$PWD/$WORK:/rules:ro" --workdir /rules --entrypoint promtool "$PROMETHEUS_IMAGE" "$@"
+}
+if promtool check rules rules.yaml >"$WORK/check.log" 2>&1; then
+  pass "promtool check rules"
+else
+  cat "$WORK/check.log"
+  fail "promtool check rules"
+fi
+if promtool test rules alert-rules-test.yaml >"$WORK/test.log" 2>&1; then
+  pass "alert rules fire, and stay quiet, when they should (promtool test rules)"
+else
+  cat "$WORK/test.log"
+  fail "promtool test rules"
+fi
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures check(s) failed"

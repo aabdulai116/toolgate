@@ -11,7 +11,7 @@ FROM python:3.14.11-slim-trixie@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0
 RUN useradd --system --uid 10001 --no-create-home toolgate
 COPY --from=build /opt/venv /opt/venv
 WORKDIR /app
-COPY common/http_settings.py gateway/gateway_server.py gateway/gateway_config.py gateway/policy.py gateway/rate_limit.py gateway/audit_log.py gateway/auth.py gateway/rules.py ./
+COPY common/http_settings.py gateway/gateway_server.py gateway/gateway_config.py gateway/policy.py gateway/rate_limit.py gateway/audit_log.py gateway/auth.py gateway/rules.py gateway/metrics.py ./
 # Listen on every address inside the container; docker-compose.yml decides
 # what outside the container can reach it.
 ENV PATH=/opt/venv/bin:$PATH \
@@ -21,5 +21,6 @@ ENV PATH=/opt/venv/bin:$PATH \
     PORT=8000 \
     TOOLGATE_CONFIG=/config/toolgate.yaml
 USER 10001
-EXPOSE 8000
+# 8000 is MCP, for agents. 9000 is /metrics, for Prometheus only.
+EXPOSE 8000 9000
 CMD ["python", "gateway_server.py"]

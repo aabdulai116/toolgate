@@ -14,7 +14,7 @@ fi
 umask 077
 {
   echo "ADMIN_TOKEN=$(openssl rand -hex 32)"
-  for name in POSTGRES_PASSWORD GATEWAY_DB_PASSWORD SQL_READER_DB_PASSWORD ADMIN_DB_PASSWORD; do
+  for name in POSTGRES_PASSWORD GATEWAY_DB_PASSWORD SQL_READER_DB_PASSWORD ADMIN_DB_PASSWORD GRAFANA_ADMIN_PASSWORD; do
     echo "$name=$(openssl rand -hex 24)"
   done
 } > .env

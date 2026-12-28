@@ -1,0 +1,103 @@
+{{- /*
+What Prometheus collects from ToolGate, and the two alerts. Needs
+kube-prometheus-stack installed first (k8s/up.sh does that), because it
+defines the ServiceMonitor and PrometheusRule types.
+
+Each ServiceMonitor says: find the Service with this label, and every 15
+seconds read its "metrics" port at this path.
+*/ -}}
+{{- if .Values.monitoring.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    release: {{ .Values.monitoring.release }}
+    {{- include "toolgate.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app: gateway
+  endpoints:
+    - port: metrics
+      path: /metrics
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: admin-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    release: {{ .Values.monitoring.release }}
+    {{- include "toolgate.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app: admin-api
+  endpoints:
+    - port: metrics
+      path: /actuator/prometheus
+{{- range $server := .Values.toolServers }}
+{{- if eq $server.runtime "spring" }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $server.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    release: {{ $.Values.monitoring.release }}
+    {{- include "toolgate.labels" $ | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app: {{ $server.name }}
+  endpoints:
+    - port: metrics
+      path: /actuator/prometheus
+{{- end }}
+{{- end }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: toolgate
+  namespace: {{ .Release.Namespace }}
+  labels:
+    release: {{ .Values.monitoring.release }}
+    {{- include "toolgate.labels" . | nindent 4 }}
+spec:
+  groups:
+    - name: toolgate
+      rules:
+        # Only calls the gateway sent to a tool server are timed, so blocked
+        # calls (answered at once) can't hide slow tool servers.
+        - alert: ToolGateSlowCalls
+          expr: |
+            histogram_quantile(0.99, sum by (le) (rate(toolgate_tool_call_duration_seconds_bucket[1m])))
+              > {{ .Values.monitoring.latencyAlertSeconds }}
+          for: {{ .Values.monitoring.alertFor }}
+          labels:
+            severity: warning
+          annotations:
+            summary: p99 tool call latency is above {{ mulf .Values.monitoring.latencyAlertSeconds 1000 }} ms
+            description: 'The slowest 1 in 100 tool calls took {{ "{{" }} $value | humanizeDuration {{ "}}" }} over the last minute.'
+            runbook: docs/runbook.md, "ToolGateSlowCalls"
+        # Failed means the tool server couldn't be reached, timed out or
+        # refused the request. Blocked calls are the gateway doing its job, and
+        # tool_error is the tool saying the input was wrong, so neither counts.
+        # With no traffic both sides are 0 and the result is empty: no alert.
+        - alert: ToolGateFailingCalls
+          expr: |
+            sum(rate(toolgate_upstream_errors_total{kind!="tool_error"}[1m]))
+              / sum(rate(toolgate_tool_calls_total{outcome!="blocked"}[1m]))
+              > {{ .Values.monitoring.errorAlertRatio }}
+          for: {{ .Values.monitoring.alertFor }}
+          labels:
+            severity: critical
+          annotations:
+            summary: more than {{ mulf .Values.monitoring.errorAlertRatio 100 }}% of tool calls are failing
+            description: '{{ "{{" }} $value | humanizePercentage {{ "}}" }} of tool calls failed over the last minute.'
+            runbook: docs/runbook.md, "ToolGateFailingCalls"
+{{- end }}

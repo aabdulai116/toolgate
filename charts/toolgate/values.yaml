@@ -20,6 +20,26 @@ imagePullPolicy: Never
 # the pods that use it, so "helm upgrade" replaces them.
 imageIds: {}
 
+# The port on which the gateway and the Spring Boot services serve their
+# numbers for Prometheus (and, for Spring Boot, their health checks). It is
+# separate from the port agents and admins use, and only Prometheus and the
+# kubelet's probes call it. Every pod has its own network, so all of them can
+# use the same number. A tool server can't use it as its own port.
+metricsPort: 9000
+
+# Prometheus collection and alert rules (Step 10). k8s/up.sh installs
+# kube-prometheus-stack as the release "monitoring" first, because the
+# ServiceMonitor and PrometheusRule types come from it. Its Prometheus only
+# reads objects labelled release: <its release name>, so that label is set
+# from here; a wrong value fails silently (no numbers, no alerts).
+monitoring:
+  enabled: true
+  release: monitoring
+  # The two alerts in templates/monitoring.yaml. See docs/runbook.md.
+  latencyAlertSeconds: 0.5
+  errorAlertRatio: 0.05
+  alertFor: 2m
+
 # The tool servers. For each entry the chart makes a Deployment and a
 # Service, and adds the server to the gateway's settings as
 # http://<name>:<port>/mcp. Adding a tool server is one new entry here and
@@ -31,7 +51,8 @@ imageIds: {}
 #   image:    the image to run.
 #   port:     the port the program listens on.
 #   runtime:  "python" (health check at /healthz) or "spring" (Spring Boot's
-#             liveness and readiness checks, plus a /tmp folder for Tomcat).
+#             liveness and readiness checks and Prometheus numbers on
+#             metricsPort, plus a /tmp folder for Tomcat).
 #   secretEnv: names of keys in the Secret to pass in as variables. They are
 #             set before env, so env values can use them as $(NAME).
 #   env:      other variables, as a list of name and value.

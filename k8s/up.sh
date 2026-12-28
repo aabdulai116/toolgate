@@ -11,6 +11,10 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 export PATH="$PWD/.tools/bin:$PATH"
+# Helm's cache and settings stay inside the project, like the tools.
+export HELM_CACHE_HOME="$PWD/.tools/helm/cache"
+export HELM_CONFIG_HOME="$PWD/.tools/helm/config"
+export HELM_DATA_HOME="$PWD/.tools/helm/data"
 
 CLUSTER=toolgate
 # The cluster's own Docker network, instead of kind's shared "kind" network.
@@ -32,8 +36,19 @@ FRONT_DOOR_NAME=toolgate-front-door
 FRONT_DOOR_IMAGE=alpine/socat:1.8.1.3@sha256:c20bdf9720e300a0bf4995b28f795e45ff76ad1ad154a659e8e5f4e8e91e9ef6
 FRONT_DOOR_PORT=${FRONT_DOOR_PORT:-8080}
 SECRET_KEYS="POSTGRES_PASSWORD GATEWAY_DB_PASSWORD SQL_READER_DB_PASSWORD ADMIN_DB_PASSWORD ADMIN_TOKEN"
+# Prometheus, Grafana and Alertmanager (Step 10), from the kube-prometheus-stack
+# chart. The SHA-256 is of the chart file, and the same file is attached to
+# the chart's GitHub release; the download is refused if it differs. (Helm 4
+# can't pin an OCI chart by digest: it compares the manifest's digest with the
+# file's and always fails.)
+MONITORING_NAMESPACE=monitoring
+MONITORING_RELEASE=monitoring
+MONITORING_CHART_URL=oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack
+MONITORING_CHART_VERSION=96.11.1
+MONITORING_CHART_SHA256=1127cfb0cdc3615b8a60936d3001a1bc471fdec05eef4a299ef513e6eaf6ff6f
+MONITORING_CHART=.tools/charts/kube-prometheus-stack-$MONITORING_CHART_VERSION.tgz
 
-for tool in kind kubectl helm docker; do
+for tool in kind kubectl helm docker shasum; do
   if ! command -v "$tool" >/dev/null; then
     echo "missing $tool: run scripts/install-k8s-tools.sh first (docker: start Colima)" >&2
     exit 1
@@ -123,23 +138,59 @@ kubectl create namespace "$NAMESPACE" --dry-run=client --output yaml | kubectl a
 kubectl create configmap toolgate-db --namespace "$NAMESPACE" --from-file=db/ \
   --dry-run=client --output yaml | kubectl apply --server-side --force-conflicts -f -
 
-# Only the five values the cluster needs go into the Secret, not the whole
-# .env (which also holds agent keys). The temporary file is readable only by
-# you and deleted at once; values never appear on a command line.
+# Only the values the cluster needs go into Secrets, not the whole .env
+# (which also holds agent keys). The temporary file is readable only by you
+# and deleted at once; values never appear on a command line.
 SECRET_FILE=$(mktemp)
 chmod 600 "$SECRET_FILE"
 trap 'rm -f "$SECRET_FILE"' EXIT
-for key in $SECRET_KEYS; do
-  line=$(grep -E "^${key}=." .env | tail -n 1 || true)
+env_line() {
+  local line
+  line=$(grep -E "^${1}=." .env | tail -n 1 || true)
   if [ -z "$line" ]; then
-    echo "set $key in .env (see .env.example)" >&2
+    echo "set $1 in .env (see .env.example)" >&2
     exit 1
   fi
-  echo "$line" >> "$SECRET_FILE"
+  echo "$line"
+}
+for key in $SECRET_KEYS; do
+  env_line "$key" >> "$SECRET_FILE"
 done
 kubectl create secret generic toolgate-secrets --namespace "$NAMESPACE" --from-env-file="$SECRET_FILE" \
   --dry-run=client --output yaml | kubectl apply --server-side --force-conflicts -f -
+
+kubectl create namespace "$MONITORING_NAMESPACE" --dry-run=client --output yaml | kubectl apply -f -
+# Grafana reads its admin login from these two keys (k8s/monitoring-values.yaml).
+grafana_line=$(env_line GRAFANA_ADMIN_PASSWORD)
+{
+  echo "admin-user=admin"
+  echo "admin-password=${grafana_line#GRAFANA_ADMIN_PASSWORD=}"
+} > "$SECRET_FILE"
+kubectl create secret generic grafana-admin --namespace "$MONITORING_NAMESPACE" --from-env-file="$SECRET_FILE" \
+  --dry-run=client --output yaml | kubectl apply --server-side --force-conflicts -f -
 rm -f "$SECRET_FILE"
+
+echo "== monitoring (Prometheus, Grafana, Alertmanager)"
+if [ ! -f "$MONITORING_CHART" ]; then
+  mkdir -p .tools/charts
+  helm pull "$MONITORING_CHART_URL" --version "$MONITORING_CHART_VERSION" --destination .tools/charts
+fi
+if ! echo "$MONITORING_CHART_SHA256  $MONITORING_CHART" | shasum -a 256 --check --status; then
+  rm -f "$MONITORING_CHART"
+  echo "the downloaded $MONITORING_CHART doesn't match its pinned SHA-256; deleted it" >&2
+  exit 1
+fi
+# The dashboard is kept in dashboards/ so anyone can import it into any
+# Grafana. A chart can only read files inside its own folder, so it is loaded
+# here, like db/. Grafana's sidecar picks up ConfigMaps with this label.
+kubectl create configmap toolgate-dashboard --namespace "$MONITORING_NAMESPACE" --from-file=dashboards/toolgate.json \
+  --dry-run=client --output yaml \
+  | kubectl label --local --filename - grafana_dashboard=1 --output yaml \
+  | kubectl apply --server-side --force-conflicts -f -
+# --wait: ToolGate's chart below adds ServiceMonitors and alert rules, which
+# need the stack's resource types and its rule-checking webhook to be ready.
+helm upgrade --install "$MONITORING_RELEASE" "$MONITORING_CHART" --namespace "$MONITORING_NAMESPACE" \
+  --values k8s/monitoring-values.yaml --wait --timeout 10m
 
 echo "== helm chart"
 # Step 8 made these objects with kubectl apply. Helm refuses to take over

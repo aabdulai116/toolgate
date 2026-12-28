@@ -57,8 +57,9 @@ class RecordingClient:
 class Setup:
     """Everything one test needs: the app, its audit log and its clock."""
 
-    def __init__(self, app, audit_log, clock, upstream_calls, gateway, policy):
+    def __init__(self, app, audit_log, clock, upstream_calls, gateway, policy, metrics):
         self.app = app
+        self.metrics = metrics
         self.gateway = gateway
         self.policy = policy
         self.audit_log = audit_log
@@ -119,7 +120,7 @@ async def setup(sql_server_on_test_shop, audit_database_url):
     # transport doesn't run on its own.
     starlette_app = app.app
     async with starlette_app.router.lifespan_context(starlette_app):
-        yield Setup(app, audit_log, clock, upstream_calls, gateway, policy)
+        yield Setup(app, audit_log, clock, upstream_calls, gateway, policy, guard.metrics)
     await audit_log.close()
 
 
@@ -372,7 +373,7 @@ class BrokenAuditLog:
 async def test_refused_request_still_gets_401_when_the_audit_log_fails(setup):
     from auth import AgentKeyMiddleware
 
-    middleware = AgentKeyMiddleware(setup.app.app, setup.app.rules, BrokenAuditLog())
+    middleware = AgentKeyMiddleware(setup.app.app, setup.app.rules, BrokenAuditLog(), setup.metrics)
     transport = httpx2.ASGITransport(app=middleware)
     async with httpx2.AsyncClient(transport=transport, base_url=BASE_URL) as http:
         response = await http.post(MCP_URL, json=tools_call_body("notes_search", {"query": "x"}))
@@ -414,4 +415,140 @@ async def test_calls_still_work_while_the_audit_database_is_down(setup):
     reader = setup.policy.find_agent(READER_KEY)
     result = await guard.call_tool(reader, "notes_search", {"query": "failover"})
     assert not result.is_error
+    await down.close()
+
+
+# Metrics (Step 10)
+
+
+def metric(setup, name, labels):
+    value = setup.metrics.registry.get_sample_value(name, labels)
+    if value is None:
+        return 0
+    return value
+
+
+def calls(setup, agent, tool, outcome):
+    return metric(setup, "toolgate_tool_calls_total", {"agent": agent, "tool": tool, "outcome": outcome})
+
+
+def blocked(setup, reason):
+    return metric(setup, "toolgate_blocked_calls_total", {"reason": reason})
+
+
+def upstream_errors(setup, server, kind):
+    return metric(setup, "toolgate_upstream_errors_total", {"server": server, "kind": kind})
+
+
+def timed(setup, tool):
+    return metric(setup, "toolgate_tool_call_duration_seconds_count", {"tool": tool})
+
+
+async def test_allowed_call_is_counted_and_timed(setup):
+    async with setup.mcp_client(ANALYST_KEY) as client:
+        await client.call_tool("notes_search", {"query": "failover"})
+    assert calls(setup, "analyst", "notes_search", "allowed") == 1
+    assert timed(setup, "notes_search") == 1
+
+
+async def test_not_permitted_call_is_counted_as_blocked_and_not_timed(setup):
+    async with setup.mcp_client(READER_KEY) as client:
+        await client.call_tool("sql_query", {"sql": "SELECT 1"})
+    assert blocked(setup, "not_permitted") == 1
+    assert calls(setup, "reader", "sql_query", "blocked") == 1
+    assert timed(setup, "sql_query") == 0
+
+
+async def test_rate_limited_call_is_counted_as_blocked(setup):
+    async with setup.mcp_client(READER_KEY) as client:
+        for _ in range(4):
+            await client.call_tool("notes_search", {"query": "x"})
+    assert blocked(setup, "rate_limited") == 1
+    assert calls(setup, "reader", "notes_search", "allowed") == 3
+
+
+async def test_missing_and_wrong_keys_are_counted_as_bad_key(setup):
+    async with setup.http_client() as http:
+        await http.post(MCP_URL, json=tools_call_body("notes_search", {"query": "x"}))
+    async with setup.http_client(headers={"Authorization": "Bearer tg_not_a_real_key"}) as http:
+        await http.post(MCP_URL, json=tools_call_body("notes_search", {"query": "x"}))
+    assert blocked(setup, "bad_key") == 2
+
+
+async def test_healthz_is_not_counted_as_a_bad_key(setup):
+    async with setup.http_client() as http:
+        await http.get(BASE_URL + "/healthz")
+    assert blocked(setup, "bad_key") == 0
+
+
+async def test_made_up_tool_names_share_one_label(setup):
+    # Each label value is a separate series in Prometheus's memory, so a
+    # caller sending thousands of made-up names must not create thousands.
+    async with setup.mcp_client(ANALYST_KEY) as client:
+        for number in range(5):
+            await client.call_tool(f"sql_made_up_{number}", {})
+    assert calls(setup, "analyst", "unknown", "error") == 5
+    for number in range(5):
+        assert calls(setup, "analyst", f"sql_made_up_{number}", "error") == 0
+    # The gateway never reached a tool server, so it isn't an upstream error.
+    assert upstream_errors(setup, "sql", "unavailable") == 0
+    assert timed(setup, "unknown") == 0
+
+
+async def test_guessed_hidden_tool_is_labelled_unknown_too(setup):
+    async with setup.mcp_client(READER_KEY) as client:
+        await client.call_tool("sql_drop_everything", {})
+    assert calls(setup, "reader", "unknown", "blocked") == 1
+
+
+async def test_tool_error_is_counted_as_an_upstream_error(setup):
+    async with setup.mcp_client(ANALYST_KEY) as client:
+        await client.call_tool("sql_query", {"sql": "DROP TABLE orders"})
+    assert calls(setup, "analyst", "sql_query", "error") == 1
+    assert upstream_errors(setup, "sql", "tool_error") == 1
+    assert timed(setup, "sql_query") == 1
+
+
+async def test_server_that_is_down_is_counted_as_unavailable(setup):
+    async with setup.mcp_client(ANALYST_KEY) as client:
+        # Listing first fills the gateway's tool list, as in a running system.
+        await client.list_tools()
+        working_connect = setup.gateway.connect
+
+        def connect(server):
+            if server.name == "sql":
+                raise ConnectionError("sql-server is scaled to zero")
+            return working_connect(server)
+
+        setup.gateway.connect = connect
+        result = await client.call_tool("sql_query", {"sql": "SELECT 1"})
+    assert result.is_error
+    assert calls(setup, "analyst", "sql_query", "error") == 1
+    assert upstream_errors(setup, "sql", "unavailable") == 1
+    assert timed(setup, "sql_query") == 1
+
+
+async def test_first_call_on_a_fresh_gateway_gets_its_real_tool_label(setup):
+    # A fresh gateway hasn't fetched any tool lists yet. The label must come
+    # from after the call, when the gateway has looked the tool up, or the
+    # first calls after every restart would all be counted as "unknown".
+    fresh = Gateway(setup.gateway.config, connect=setup.gateway.connect)
+    guard = Guard(fresh, setup.audit_log)
+    reader = setup.policy.find_agent(READER_KEY)
+    await guard.call_tool(reader, "notes_search", {"query": "failover"})
+    value = guard.metrics.registry.get_sample_value(
+        "toolgate_tool_calls_total", {"agent": "reader", "tool": "notes_search", "outcome": "allowed"}
+    )
+    assert value == 1
+
+
+async def test_metrics_still_count_while_the_audit_database_is_down(setup):
+    down = AuditLog("postgresql://toolgate_gateway:x@127.0.0.1:1/toolgate")
+    guard = Guard(setup.gateway, down)
+    reader = setup.policy.find_agent(READER_KEY)
+    await guard.call_tool(reader, "notes_search", {"query": "failover"})
+    value = guard.metrics.registry.get_sample_value(
+        "toolgate_tool_calls_total", {"agent": "reader", "tool": "notes_search", "outcome": "allowed"}
+    )
+    assert value == 1
     await down.close()

@@ -1,4 +1,5 @@
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -72,3 +73,25 @@ def test_missing_admin_tables_exit_with_one_clear_line(make_test_database):
     url = postgres_conninfo("toolgate_gateway", os.environ["GATEWAY_DB_PASSWORD"], name)
     result = run_gateway({"TOOLGATE_DATABASE_URL": url})
     assert_one_clear_line(result, "rules error: cannot read the agent rules")
+
+
+def test_bad_metrics_port_exits_with_one_clear_line(audit_database_url, admin_tables):
+    for value in ["nine", "0", "70000"]:
+        result = run_gateway({"TOOLGATE_DATABASE_URL": audit_database_url, "METRICS_PORT": value})
+        assert_one_clear_line(result, "metrics error: METRICS_PORT must be")
+
+
+def test_metrics_port_equal_to_the_mcp_port_exits_with_one_clear_line(audit_database_url, admin_tables):
+    # Both servers would try to listen on one port; the one that came second
+    # would fail with an "address in use" traceback.
+    result = run_gateway({"TOOLGATE_DATABASE_URL": audit_database_url, "PORT": "8123", "METRICS_PORT": "8123"})
+    assert_one_clear_line(result, "metrics error: METRICS_PORT must differ from PORT")
+
+
+def test_metrics_port_already_taken_exits_with_one_clear_line(audit_database_url, admin_tables):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        result = run_gateway({"TOOLGATE_DATABASE_URL": audit_database_url, "METRICS_PORT": str(port)})
+    assert_one_clear_line(result, f"metrics error: cannot listen on port {port}")

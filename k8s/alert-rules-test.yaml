@@ -1,0 +1,140 @@
+# Unit tests for the two alerts in charts/toolgate/templates/monitoring.yaml,
+# run by k8s/check-chart.sh with Prometheus's own promtool. Each test feeds
+# made-up numbers in and checks when each alert fires.
+#
+# Series values: "0+10x40" means start at 0 and add 10 every interval
+# (15 seconds) 40 times, a steady 40 calls per minute. Counters only go up;
+# the rules look at how fast they grow.
+rule_files:
+  - rules.yaml
+evaluation_interval: 15s
+
+tests:
+  # Every forwarded call takes between 0.5 and 0.75 seconds.
+  - name: slow calls fire after 2 minutes
+    interval: 15s
+    input_series:
+      - series: 'toolgate_tool_call_duration_seconds_bucket{tool="sql_query", le="0.5"}'
+        values: "0x40"
+      - series: 'toolgate_tool_call_duration_seconds_bucket{tool="sql_query", le="0.75"}'
+        values: "0+10x40"
+      - series: 'toolgate_tool_call_duration_seconds_bucket{tool="sql_query", le="+Inf"}'
+        values: "0+10x40"
+    alert_rule_test:
+      # Slow from the first minute on, but not yet for 2 minutes.
+      - eval_time: 2m
+        alertname: ToolGateSlowCalls
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ToolGateSlowCalls
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: p99 tool call latency is above 500 ms
+              # Prometheus places p99 99% of the way into the 0.5-0.75 bucket.
+              description: The slowest 1 in 100 tool calls took 747.5ms over the last minute.
+              runbook: docs/runbook.md, "ToolGateSlowCalls"
+
+  - name: fast calls never fire
+    interval: 15s
+    input_series:
+      - series: 'toolgate_tool_call_duration_seconds_bucket{tool="notes_search", le="0.1"}'
+        values: "0+10x40"
+      - series: 'toolgate_tool_call_duration_seconds_bucket{tool="notes_search", le="+Inf"}'
+        values: "0+10x40"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ToolGateSlowCalls
+        exp_alerts: []
+
+  # sql-server is down: half the calls go to it and fail as "unavailable".
+  - name: failing calls fire after 2 minutes
+    interval: 15s
+    input_series:
+      - series: 'toolgate_tool_calls_total{agent="analyst", tool="notes_search", outcome="allowed"}'
+        values: "0+10x40"
+      - series: 'toolgate_tool_calls_total{agent="analyst", tool="sql_query", outcome="error"}'
+        values: "0+10x40"
+      - series: 'toolgate_upstream_errors_total{server="sql", kind="unavailable"}'
+        values: "0+10x40"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ToolGateFailingCalls
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ToolGateFailingCalls
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: more than 5% of tool calls are failing
+              description: 50% of tool calls failed over the last minute.
+              runbook: docs/runbook.md, "ToolGateFailingCalls"
+
+  # 1 call in 100 fails: below the 5% line.
+  - name: a few failures don't fire
+    interval: 15s
+    input_series:
+      - series: 'toolgate_tool_calls_total{agent="analyst", tool="notes_search", outcome="allowed"}'
+        values: "0+99x40"
+      - series: 'toolgate_tool_calls_total{agent="analyst", tool="sql_query", outcome="error"}'
+        values: "0+1x40"
+      - series: 'toolgate_upstream_errors_total{server="sql", kind="timeout"}'
+        values: "0+1x40"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ToolGateFailingCalls
+        exp_alerts: []
+
+  # The tool answered "bad input" every time. That is the agent's mistake,
+  # not an outage, so it is on the dashboard but doesn't page anyone.
+  - name: tool errors don't fire
+    interval: 15s
+    input_series:
+      - series: 'toolgate_tool_calls_total{agent="analyst", tool="sql_query", outcome="error"}'
+        values: "0+10x40"
+      - series: 'toolgate_upstream_errors_total{server="sql", kind="tool_error"}'
+        values: "0+10x40"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ToolGateFailingCalls
+        exp_alerts: []
+
+  # Lots of blocked calls and one failure in ten forwarded calls. Blocked
+  # calls are left out of the ratio, so it is 10% and fires; counted in, they
+  # would hide the failures (1 in 110).
+  - name: blocked calls don't hide failures
+    interval: 15s
+    input_series:
+      - series: 'toolgate_tool_calls_total{agent="reader", tool="sql_query", outcome="blocked"}'
+        values: "0+100x40"
+      - series: 'toolgate_tool_calls_total{agent="analyst", tool="notes_search", outcome="allowed"}'
+        values: "0+9x40"
+      - series: 'toolgate_tool_calls_total{agent="analyst", tool="sql_query", outcome="error"}'
+        values: "0+1x40"
+      - series: 'toolgate_upstream_errors_total{server="sql", kind="unavailable"}'
+        values: "0+1x40"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ToolGateFailingCalls
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: more than 5% of tool calls are failing
+              description: 10% of tool calls failed over the last minute.
+              runbook: docs/runbook.md, "ToolGateFailingCalls"
+
+  - name: no traffic fires nothing
+    interval: 15s
+    input_series:
+      - series: 'toolgate_tool_calls_total{agent="analyst", tool="notes_search", outcome="allowed"}'
+        values: "0x40"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ToolGateFailingCalls
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: ToolGateSlowCalls
+        exp_alerts: []

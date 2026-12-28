@@ -1,6 +1,6 @@
 # ToolGate design
 
-Status: Step 9 of 12. Two Python tool servers, one Java tool server, the gateway and the Java admin API exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log to Postgres. It reads the agent rules from Postgres, where admin-api manages them. GitHub Actions tests every change and publishes the images. The same parts also run on a local kind cluster, with two gateway copies, installed by a Helm chart; CI starts a kind cluster and calls tools through it on every change. Sections marked *(planned)* describe parts that are not built yet.
+Status: Step 10 of 12. Two Python tool servers, one Java tool server, the gateway and the Java admin API exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log to Postgres. It reads the agent rules from Postgres, where admin-api manages them. GitHub Actions tests every change and publishes the images. The same parts also run on a local kind cluster, with two gateway copies, installed by a Helm chart; CI starts a kind cluster and calls tools through it on every change. On the cluster, Prometheus collects numbers from the gateway and the two Java services, Grafana shows them on one dashboard, and two alert rules cover slow and failing calls. Sections marked *(planned)* describe parts that are not built yet.
 
 ## Problem
 
@@ -99,7 +99,7 @@ The gateway will check who may call what, but each tool server still refuses uns
 - **Compose.** `docker-compose.yml` runs the four services plus `postgres:18.7` and `redis:8.8.6`. Only the gateway (8000), admin-api (8090, since Step 6) and Postgres (5432, for tests and psql) are reachable from the computer, and only on 127.0.0.1. The tool servers are reachable only by the gateway. Our four containers can't write to their own files, have no Linux capabilities, and can't gain more rights.
 - **Settings.** Every address and password comes from environment variables; passwords live only in `.env`. Inside Compose the gateway reads `toolgate.compose.yaml`, which names the servers by their Compose names (`http://notes:8001/mcp`).
 - **Host check.** A server inside a container must listen on `0.0.0.0`, and the Python MCP SDK turns its `Host` header check off completely for that address. We always pass the check's settings ourselves (`common/http_settings.py`), with the service's own Compose name added through `ALLOWED_HOSTS`.
-- **Health.** `/healthz` on the Python services and `/actuator/health` on tickets-server say only that the process is up. They don't check Postgres or the tool servers, because Kubernetes restarts a service whose check fails, and restarting it can't fix something else that is down.
+- **Health.** `/healthz` on the Python services and `/actuator/health` on tickets-server say only that the process is up. They don't check Postgres or the tool servers, because Kubernetes restarts a service whose check fails, and restarting it can't fix something else that is down. Since Step 10 the Java services serve health on a separate management port (tickets-server 9003, admin-api 9090; 9000 in Kubernetes), not on their main port; see "Monitoring".
 - **Postgres setup.** `db/init.sh` runs once, when the Postgres volume is empty: it makes the `toolgate_gateway`, `sql_reader` and (since Step 6) `toolgate_admin` roles and loads `db/shop.sql` and `db/toolgate.sql` (called `audit.sql` in Step 5). `servers/sql/seed_db.py` writes `db/shop.sql` from the same fixed random seed as before, so the rows didn't change. The tests build fresh databases from the same SQL files.
 - **Maven in Docker.** The JDK image has no `unzip`, so the Maven Wrapper downloads the `.tar.gz` but still checks it against the `.zip` checksum, and always fails. The Dockerfile downloads Maven 3.10.3 itself with `ADD --checksum` instead.
 
@@ -118,7 +118,7 @@ admin-api is a Spring Boot 4.2 service on port 8090 with Spring Web, Spring Data
 
 - **Tables.** Flyway makes four tables in their own `admin` schema of the `toolgate` database: `agents`, `agent_keys` (hash, made, turned off), `agent_tools` and `admin_log`. The migration file also holds the rules as Postgres `CHECK`s, so a bad name, hash, pattern or limit can't get in even past the API. Hibernate only checks that the Java classes match the tables (`ddl-auto=validate`); it never changes them.
 - **Who may do what.** admin-api logs in as `toolgate_admin`, which owns the `admin` schema and nothing else: it can't read the audit log or the shop data. The gateway's user gets read only rights on every table in that schema, through default privileges set in `db/toolgate.sql`, so a later migration's tables are readable too.
-- **The admin token.** Every request needs `Authorization: Bearer <ADMIN_TOKEN>`, checked by a servlet filter with a constant time comparison. admin-api refuses to start with no token or one shorter than 32 characters. Only `GET /actuator/health` works without it, matched on the exact path so tricks like `/actuator/health/../../agents` still need the token (tested against the real Tomcat with `curl --path-as-is`).
+- **The admin token.** Every request needs `Authorization: Bearer <ADMIN_TOKEN>`, checked by a servlet filter with a constant time comparison. admin-api refuses to start with no token or one shorter than 32 characters. Until Step 10, `GET /actuator/health` (and from Step 8 the two probe paths) worked without it, matched on the exact path so tricks like `/actuator/health/../../agents` still needed the token. Since Step 10 all of `/actuator` is on the separate management port, which the filter doesn't cover, so the admin port has no exceptions at all: every request on it needs the token.
 - **`DELETE` turns a key off instead of erasing it.** A change from the PRD, agreed before building: the row keeps when the key was made and when it was turned off, which is the history an audit needs.
 - **`admin_log`.** Each change and its log row are saved in one transaction, so neither can exist without the other. Failed requests, and requests that set a value to what it already is, change nothing and log nothing. A key appears in the log only by its id.
 - **Strict input.** JSON is read strictly: `1.5`, `"5"`, a field sent twice, an unknown field and anything after the JSON object are all refused with `400`. Jackson's defaults would have stored `1`, `5`, the second value, and silently ignored the rest (found in the bug hunt). Bodies over 64 KB are refused.
@@ -137,7 +137,7 @@ One workflow, `.github/workflows/ci.yml`, with four jobs (the kubernetes job cam
 
 - **python:** installs `requirements-dev.txt` on Python 3.14.11 (the same as the images), runs `ruff check`, starts the Compose Postgres with passwords made for that run, and runs pytest with `--cov-fail-under=80`.
 - **java:** for each Java project, `./mvnw verify` on Temurin 25.0.5: compiles, runs JUnit (Testcontainers starts its own Postgres), and JaCoCo fails the build under 80% line coverage.
-- **kubernetes:** installs the pinned kind, kubectl and Helm with `scripts/install-k8s-tools.sh`, runs `k8s/check-chart.sh`, writes a throwaway `.env`, runs `make up` (the same command as on a Mac) and then `k8s/check.sh`. Only on failure it prints pods, events and the last log lines. It runs next to the test jobs, not after them, so a broken chart shows up as soon as a broken test.
+- **kubernetes:** installs the pinned kind, kubectl and Helm with `scripts/install-k8s-tools.sh`, runs `k8s/check-chart.sh` (since Step 10 that includes `promtool` tests of the alert rules), writes a throwaway `.env`, runs `make up` (the same command as on a Mac, which since Step 10 also installs the monitoring stack) and then `k8s/check.sh` (since Step 10 that also asks Prometheus whether the numbers and alerts arrived). Only on failure it prints pods, events and the last log lines. It runs next to the test jobs, not after them, so a broken chart shows up as soon as a broken test.
 - **images:** runs only after both test jobs pass. For each of the five services: build, scan with Trivy, and on pushes to `main` publish to `ghcr.io/<owner>/toolgate-<service>:<commit SHA>`. Pull requests build and scan but never publish.
 
 Choices:
@@ -163,7 +163,7 @@ Everything runs in the `toolgate` namespace. In Step 8 it was one plain YAML fil
 | gateway | Deployment | 2 | The only part behind the front door |
 
 - **Same locks as Compose** for our four services: user 10001, read-only files, no Linux capabilities, no privilege escalation, plus the default seccomp profile. Each pod also gets no Kubernetes API token (`automountServiceAccountToken: false`), and `enableServiceLinks: false`, so Kubernetes doesn't add variables like `REDIS_PORT` that can clash with settings programs read.
-- **Probes.** Python services: `/healthz` for readiness and liveness. Java services: Spring Boot's `/actuator/health/liveness` and `/readiness`, with a startup probe allowing 60 seconds. Postgres: `pg_isready` over TCP, so it isn't ready until the first-start scripts finish. Bug found: admin-api's token check only let `/actuator/health` through, so Kubernetes' liveness probe got 401 and kept restarting a healthy admin-api. Fixed by allowing the two probe paths exactly (still GET only, still refusing path tricks), with a test that failed first.
+- **Probes.** Python services: `/healthz` for readiness and liveness. Java services: Spring Boot's `/actuator/health/liveness` and `/readiness` (on the `metrics` port since Step 10), with a startup probe allowing 60 seconds. Postgres: `pg_isready` over TCP, so it isn't ready until the first-start scripts finish. Bug found: admin-api's token check only let `/actuator/health` through, so Kubernetes' liveness probe got 401 and kept restarting a healthy admin-api. Fixed by allowing the two probe paths exactly (still GET only, still refusing path tricks), with a test that failed first.
 - **Start order.** Kubernetes has no `depends_on`. The gateway and admin-api exit while Postgres or admin-api's tables aren't there yet, and Kubernetes restarts them until they are: a fresh start shows two to four restarts, then everything is ready in about a minute.
 - **Images** are loaded with `kind load docker-image` and use `imagePullPolicy: Never`, so pods run exactly what was built locally. A rebuilt image keeps its `:dev` tag, so in Step 8 the pods kept running the old one until the Deployment was restarted by hand, and the README's "run it again after rebuilding an image" was wrong (checked in Step 9: the new image reached the node, the pod didn't change). Since Step 9, `up.sh` passes each image's ID to the chart, which puts it on the pods that use it, so `make up` after a rebuild replaces exactly those pods.
 
@@ -187,6 +187,40 @@ The PRD's plan: Gateway API, served by cloud-provider-kind. Two problems came up
 - **Uninstall keeps the data.** `helm uninstall` leaves the Postgres disk (Kubernetes keeps a StatefulSet's disks), the Secret and the `toolgate-db` ConfigMap. Tested: after uninstall and `make up`, the old keys still worked.
 - **Our own Postgres and Redis templates**, from the official images, as the PRD says, instead of Bitnami's charts.
 - **Step 8 leftovers.** Helm won't take over objects that kubectl made. `up.sh` checks for them and says to run `make down` first, instead of Helm's unclear error.
+
+## Monitoring (Step 10)
+
+```mermaid
+flowchart LR
+    gateway["gateway x2<br/>:9000/metrics"] --> prom["Prometheus<br/>every 15 s"]
+    tickets["tickets-server<br/>:9000/actuator/prometheus"] --> prom
+    adminapi["admin-api<br/>:9000/actuator/prometheus"] --> prom
+    prom --> grafana["Grafana<br/>ToolGate dashboard"]
+    prom -->|2 alert rules| am["Alertmanager"]
+```
+
+- **Stack.** kube-prometheus-stack 96.11.1 in its own `monitoring` namespace, installed by `k8s/up.sh` before ToolGate's chart (whose ServiceMonitors and PrometheusRule need the types it adds). Settings in `k8s/monitoring-values.yaml`: node-exporter, kube-state-metrics, the built-in Kubernetes alerts and dashboards and the scraping of Kubernetes' own parts are off. They cost memory in a 6 GB VM, ToolGate doesn't use them, and several of the built-in alerts fire on kind for reasons unrelated to ToolGate. Collection and rule checks every 15 seconds, one day of history.
+- **Pinning.** Helm 4 can't pin an OCI chart by digest (it compares the OCI manifest's digest with the chart file's and always fails), so `up.sh` downloads the chart by version and checks the file's SHA-256, which matches the file attached to the chart's GitHub release. All six images are pinned by digest, each read twice: with `docker buildx imagetools inspect` and from the registry's own manifest header.
+- **Separate metrics port.** The numbers name agents and tools, so they are not served where agents can reach them. The gateway serves `/metrics` on 9000; the front door routes only to 8000. Spring Boot serves all of `/actuator` (health and Prometheus) on its management port, which also listens on 127.0.0.1 only when run outside a container (Spring's default for that port is every address). In Kubernetes every pod uses 9000, from `metricsPort` in `values.yaml`; the chart refuses a tool server on that port.
+- **Gateway metrics** (`gateway/metrics.py`, `prometheus-client` 0.27.0, its own registry so tests can build many gateways):
+
+  | Metric | Labels | Notes |
+  |---|---|---|
+  | `toolgate_tool_calls_total` | agent, tool, outcome | Every call that reached the agent rules. A tool name the gateway doesn't know is labelled `unknown`, so made-up names can't create unlimited series in Prometheus. The label is taken after forwarding: before it, a fresh gateway hasn't fetched any tool lists and every name looks unknown (found by a test). |
+  | `toolgate_tool_call_duration_seconds` | tool | Only calls sent to a tool server. Blocked calls answer in microseconds and would hide slow servers. Prometheus's default buckets, which include 0.5 s exactly, the alert's line. |
+  | `toolgate_blocked_calls_total` | reason | `not_permitted`, `rate_limited`, `bad_key`. `bad_key` counts every refused HTTP request, not only tool calls, because the key is checked before the request is read. |
+  | `toolgate_upstream_errors_total` | server, kind | `unavailable`, `timeout`, `rejected`, and `tool_error` (the tool answered with an error, usually bad input). |
+
+- **Java metrics.** Micrometer's Prometheus registry (1.18.1, from Spring Boot's list) adds JVM and HTTP request numbers to tickets-server and admin-api. No custom metrics: the gateway already counts every tool call.
+- **Alerts** (`templates/monitoring.yaml`, thresholds in `values.yaml`):
+  - `ToolGateSlowCalls`: p99 of forwarded calls above 500 ms for 2 minutes (warning).
+  - `ToolGateFailingCalls`: more than 5% of forwarded calls failing for 2 minutes (critical). Failing means `unavailable`, `timeout` or `rejected`. Blocked calls are left out of both sides of the ratio, so a flood of blocked calls can't hide real failures; `tool_error` is left out because it is the agent's input, not an outage. With no traffic the ratio has no value and nothing fires.
+  - Both are tested with `promtool test rules` (`k8s/alert-rules-test.yaml`, seven cases). Each rule was broken on purpose once to check the tests catch it.
+- **Dashboard.** `dashboards/toolgate.json`, four panels, with the Prometheus data source as a variable so the file imports into any Grafana. A chart can only read its own folder, so `up.sh` loads the file as a ConfigMap that Grafana's sidecar picks up. Grafana's stored copy matched the file except for the `id` Grafana assigns.
+- **Checks.** `k8s/check.sh` asks Prometheus, through a port-forward, whether the gateway, admin-api and tickets-server targets are up, whether both alerts are loaded and whether the calls it just made were counted. Removing the gateway ServiceMonitor's `release` label made it fail with "no healthy gateway target".
+- **Access.** Grafana, Prometheus and Alertmanager have no route from outside the cluster; they are reached with `kubectl port-forward` on 127.0.0.1. Grafana's admin password comes from `.env` through a Secret made by `up.sh`, so it isn't in any values file or in Helm's history.
+- **Known gap.** Alertmanager has no receiver: alerts show on its page and go nowhere else (see `docs/postmortems/2026-12-28-sql-server-down.md`).
+- **The drill.** With sql-server scaled to zero, `ToolGateFailingCalls` went pending after about 30 seconds and fired 2.5 minutes after the break. Latency didn't move, because refused connections fail fast; only the error alert catches that kind of outage.
 
 ## Tradeoffs
 
@@ -231,3 +265,8 @@ The PRD's plan: Gateway API, served by cloud-provider-kind. Two problems came up
 - **Step 9:** the in-cluster CI test goes through the same front door as on a Mac (cloud-provider-kind and the localhost forwarder), using `make up` itself, instead of a separate CI-only setup with `kubectl port-forward`.
 - **Step 9:** the fourth tool server for the done check is a second copy of notes-server (`wiki`), not new code; it shows the chart's list works without adding a feature the PRD doesn't ask for. It isn't kept in `values.yaml`. Agreed with Amos.
 - **Step 9:** `scripts/install-k8s-tools.sh` also covers Linux x86-64, so CI installs the same pinned, checksummed tools as a Mac, with no extra third-party actions.
+- **Step 10:** the numbers are served on a separate port (gateway 9000, Spring Boot's management port) instead of on the main port as the PRD's "add a `/metrics` address" could suggest, so agents and anyone reaching the front door can't read agent names and call counts. Agreed with Amos.
+- **Step 10:** moving Spring Boot's `/actuator` to the management port also moved health. The probes, Compose health checks and `k8s/check.sh` moved with it, and admin-api's token filter lost its health exemption, so the admin port has no unauthenticated address left.
+- **Step 10:** "calls that fail" in the error alert means forwarded calls that failed (unavailable, timeout, rejected); blocked calls and tool errors are not failures of the system. Agreed with Amos.
+- **Step 10:** most of kube-prometheus-stack is turned off to fit a 6 GB VM and to keep unrelated built-in alerts out; the cost is no node or Kubernetes-object numbers (for example, no "deployment has no ready pods" alert).
+- **Step 10:** the dashboard lives in `dashboards/` as the PRD asks and is loaded by `up.sh`, instead of inside the chart folder where Helm could read it directly.

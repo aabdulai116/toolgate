@@ -55,25 +55,27 @@ livenessProbe:
 {{/*
 Health checks for the Spring Boot programs. Spring Boot turns these two
 addresses on by itself when it sees it runs on Kubernetes. Liveness: is the
-program working at all. Readiness: should it get traffic right now.
+program working at all. Readiness: should it get traffic right now. They are
+on the management port (metricsPort), where Spring Boot serves all of
+/actuator; the main port serves none of it.
 */}}
 {{- define "toolgate.springProbes" -}}
 startupProbe:
   httpGet:
     path: /actuator/health/liveness
-    port: http
+    port: metrics
   # Up to 60 seconds to start; the probes below begin after that.
   periodSeconds: 2
   failureThreshold: 30
 readinessProbe:
   httpGet:
     path: /actuator/health/readiness
-    port: http
+    port: metrics
   periodSeconds: 3
 livenessProbe:
   httpGet:
     path: /actuator/health/liveness
-    port: http
+    port: metrics
   periodSeconds: 10
   failureThreshold: 3
 {{- end }}
@@ -133,6 +135,9 @@ toolServers list has a mistake, instead of letting the gateway fail later.
 {{- $port := toString (default "" $server.port) -}}
 {{- if or (not (regexMatch "^[1-9][0-9]{0,4}$" $port)) (gt (atoi $port) 65535) -}}
 {{- fail (printf "toolServers[%d] (%s) needs a port number from 1 to 65535, got %q" $index $name $port) -}}
+{{- end -}}
+{{- if eq (atoi $port) (int $.Values.metricsPort) -}}
+{{- fail (printf "toolServers[%d] (%s) can't use port %s: it is metricsPort, where Prometheus collects numbers" $index $name $port) -}}
 {{- end -}}
 {{- if not (has $server.runtime (list "python" "spring")) -}}
 {{- fail (printf "toolServers[%d] (%s) runtime must be python or spring, got %v" $index $name $server.runtime) -}}
