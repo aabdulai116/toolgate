@@ -44,6 +44,10 @@ spec:
             # ignores the variable.)
             - name: ALLOWED_HOSTS
               value: {{ $server.name }}
+            {{- if eq $server.runtime "spring" }}
+            - name: MANAGEMENT_PORT
+              value: {{ $.Values.metricsPort | int | quote }}
+            {{- end }}
             {{- range $key := $server.secretEnv }}
             {{- include "toolgate.secretEnv" (list $ $key) | nindent 12 }}
             {{- end }}
@@ -54,6 +58,10 @@ spec:
           ports:
             - name: http
               containerPort: {{ $server.port | int }}
+            {{- if eq $server.runtime "spring" }}
+            - name: metrics
+              containerPort: {{ $.Values.metricsPort | int }}
+            {{- end }}
           {{- include "toolgate.containerSecurity" $ | nindent 10 }}
           {{- if eq $server.runtime "spring" }}
           volumeMounts:
@@ -87,4 +95,9 @@ spec:
     - name: http
       port: {{ $server.port | int }}
       targetPort: http
+    {{- if eq $server.runtime "spring" }}
+    - name: metrics
+      port: {{ $.Values.metricsPort | int }}
+      targetPort: metrics
+    {{- end }}
 {{- end }}

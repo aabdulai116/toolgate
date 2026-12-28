@@ -5,9 +5,15 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalManagementPort;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -19,7 +25,9 @@ import org.testcontainers.utility.DockerImageName;
  * Stops Postgres under a running admin-api. This test has its own container,
  * because it stops it, and the other tests share theirs.
  */
-@SpringBootTest(properties = "toolgate.admin-token=" + AgentApiTest.TOKEN)
+@SpringBootTest(
+		webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+		properties = {"toolgate.admin-token=" + AgentApiTest.TOKEN, "management.server.port=0"})
 @AutoConfigureMockMvc
 class DatabaseDownTest {
 
@@ -36,6 +44,9 @@ class DatabaseDownTest {
 
 	@Autowired
 	private MockMvc mvc;
+
+	@LocalManagementPort
+	private int managementPort;
 
 	@Test
 	void aDownDatabaseGivesAQuick503AndHealthStaysUp() throws Exception {
@@ -58,8 +69,9 @@ class DatabaseDownTest {
 		// The health check says only that admin-api itself is running.
 		// Restarting it can't bring Postgres back, so Postgres being down
 		// must not make it fail.
-		mvc.perform(get("/actuator/health"))
-				.andExpect(status().isOk())
-				.andExpect(jsonPath("$.status").value("UP"));
+		HttpRequest health = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + managementPort + "/actuator/health")).build();
+		HttpResponse<String> response = HttpClient.newHttpClient().send(health, HttpResponse.BodyHandlers.ofString());
+		assertThat(response.statusCode()).isEqualTo(200);
+		assertThat(response.body()).contains("\"status\":\"UP\"");
 	}
 }

@@ -46,8 +46,10 @@ echo "== loading agents through admin-api"
 # way as in the README: a port-forward to 127.0.0.1 only.
 kubectl --namespace "$NAMESPACE" port-forward svc/admin-api "$ADMIN_PORT:8090" >"$WORK/forward.log" 2>&1 &
 forward_pid=$!
+# Health is on admin-api's management port, which isn't forwarded, so this
+# waits for a real answer from the admin API itself.
 for _ in $(seq 1 30); do
-  if curl --silent --output /dev/null "$ADMIN_URL/actuator/health"; then
+  if curl --silent --fail --output /dev/null --header "Authorization: Bearer $ADMIN_TOKEN" "$ADMIN_URL/agents"; then
     break
   fi
   sleep 1

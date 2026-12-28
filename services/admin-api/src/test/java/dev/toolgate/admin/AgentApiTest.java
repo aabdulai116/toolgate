@@ -105,26 +105,7 @@ class AgentApiTest {
 		mvc.perform(get("/agents").header("Authorization", "Bearer ")).andExpect(status().isUnauthorized());
 	}
 
-	@Test
-	void healthNeedsNoTokenAndSaysOnlyUp() throws Exception {
-		mvc.perform(get("/actuator/health"))
-				.andExpect(status().isOk())
-				.andExpect(jsonPath("$.status").value("UP"))
-				.andExpect(jsonPath("$.components").doesNotExist());
-	}
-
-	// Kubernetes calls these two without a token; see k8s/apps/admin-api.yaml.
-	@Test
-	void probesNeedNoTokenAndSayOnlyUp() throws Exception {
-		mvc.perform(get("/actuator/health/liveness"))
-				.andExpect(status().isOk())
-				.andExpect(jsonPath("$.status").value("UP"))
-				.andExpect(jsonPath("$.components").doesNotExist());
-		mvc.perform(get("/actuator/health/readiness"))
-				.andExpect(status().isOk())
-				.andExpect(jsonPath("$.status").value("UP"))
-				.andExpect(jsonPath("$.components").doesNotExist());
-	}
+	// Health and the probes are on the management port; see ManagementPortTest.
 
 	@Test
 	void pathTricksAroundHealthStillNeedTheToken() throws Exception {

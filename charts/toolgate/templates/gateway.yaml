@@ -44,9 +44,14 @@ spec:
             # $(NAME) is filled in by Kubernetes from the variable above.
             - name: TOOLGATE_DATABASE_URL
               value: postgresql://toolgate_gateway:$(GATEWAY_DB_PASSWORD)@postgres:5432/toolgate
+            - name: METRICS_PORT
+              value: {{ .Values.metricsPort | int | quote }}
           ports:
             - name: http
               containerPort: 8000
+            # /metrics, for Prometheus. The front door routes only to http.
+            - name: metrics
+              containerPort: {{ .Values.metricsPort | int }}
           {{- include "toolgate.containerSecurity" . | nindent 10 }}
           volumeMounts:
             # The image reads its settings from /config/toolgate.yaml.
@@ -74,3 +79,6 @@ spec:
     - name: http
       port: 8000
       targetPort: http
+    - name: metrics
+      port: {{ .Values.metricsPort | int }}
+      targetPort: metrics
