@@ -1,6 +1,7 @@
 # Direct runtime dependencies, pinned. requirements.txt is the full locked list.
 # Tests also need requirements-dev.in.
 mcp==2.3.0
+prometheus-client==0.27.0
 pyyaml==6.0.5
 psycopg[binary]==3.3.10
 psycopg-pool==3.3.4

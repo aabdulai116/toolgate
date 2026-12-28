@@ -12,6 +12,7 @@ from collections.abc import Callable
 from typing import Any
 
 from audit_log import BLOCKED, AuditEntry, AuditLog
+from metrics import GatewayMetrics
 from policy import AgentPolicy, Policy
 
 logger = logging.getLogger("toolgate.gateway")
@@ -100,8 +101,9 @@ def describe_request(scope: dict, body: bytes) -> tuple[str, str | None, int | N
 
 
 class AgentKeyMiddleware:
-    def __init__(self, app, rules: Callable[[], Policy], audit_log: AuditLog):
+    def __init__(self, app, rules: Callable[[], Policy], audit_log: AuditLog, metrics: GatewayMetrics):
         self.app = app
+        self.metrics = metrics
         # A function, not a Policy, because the rules are replaced every few
         # seconds; each request asks for the latest ones.
         self.rules = rules
@@ -139,6 +141,7 @@ class AgentKeyMiddleware:
         await self.app(scope, receive, send)
 
     async def refuse(self, scope, receive, send, reason: str, started: float) -> None:
+        self.metrics.record_blocked("bad_key")
         body = await read_limited_body(receive)
         description = describe_request(scope, body)
         method = description[0]
