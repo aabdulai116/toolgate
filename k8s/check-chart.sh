@@ -9,6 +9,10 @@ cd "$(dirname "$0")/.."
 export PATH="$PWD/.tools/bin:$PATH"
 CHART=charts/toolgate
 PYTHON=${PYTHON:-.venv/bin/python}
+if ! command -v "$PYTHON" >/dev/null; then
+  echo "missing $PYTHON: make the Python environment first (python3 -m venv .venv; .venv/bin/pip install -r requirements-dev.txt; see README)" >&2
+  exit 1
+fi
 # The same Prometheus image the cluster runs (k8s/monitoring-values.yaml).
 PROMETHEUS_IMAGE=quay.io/prometheus/prometheus:v3.17.0-distroless@sha256:733d21052814f68f8d65a336342f7f6e946a9c0575cf5a61da8a5f81dec9dba7
 

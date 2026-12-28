@@ -21,6 +21,10 @@ export TOOLGATE_URL
 ADMIN_PORT=${ADMIN_PORT:-18090}
 PROMETHEUS_PORT=${PROMETHEUS_PORT:-19090}
 KEYS_FILE=.tools/cluster-keys.env
+if ! command -v "$PYTHON" >/dev/null; then
+  echo "missing $PYTHON: make the Python environment first (python3 -m venv .venv; .venv/bin/pip install -r requirements-dev.txt; see README)" >&2
+  exit 1
+fi
 
 if [ -z "${ADMIN_TOKEN:-}" ]; then
   ADMIN_TOKEN=$(grep -E '^ADMIN_TOKEN=.' .env | tail -n 1 | cut -d '=' -f 2-)
