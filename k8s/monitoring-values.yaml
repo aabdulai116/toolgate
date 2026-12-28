@@ -1,0 +1,95 @@
+# Settings for kube-prometheus-stack, installed by k8s/up.sh as the release
+# "monitoring" in the namespace "monitoring". The chart's own defaults are at
+# https://github.com/prometheus-community/helm-charts/blob/kube-prometheus-stack-96.11.1/charts/kube-prometheus-stack/values.yaml
+#
+# The defaults watch the whole cluster: every node, every Kubernetes part and
+# dozens of built-in alerts. This laptop cluster runs in a 6 GiB VM, and
+# ToolGate only needs its own numbers, so those parts are turned off below.
+# What stays: Prometheus, Alertmanager, Grafana and the operator that turns
+# ServiceMonitors and PrometheusRules into Prometheus settings.
+#
+# Image digests: the chart fixes each image's version tag; the sha lines
+# below also fix the exact image, as for ToolGate's own Postgres and Redis.
+# Each digest was read from its registry with "docker buildx imagetools
+# inspect" and again from the registry's manifest header with curl. When the
+# chart version changes, look them up again for the new tags.
+
+# Numbers about the nodes and about every Kubernetes object. Not used by any
+# ToolGate panel or alert.
+nodeExporter:
+  enabled: false
+kubeStateMetrics:
+  enabled: false
+
+# The built-in alerts and dashboards are about the cluster itself. Many of
+# them fire on kind for reasons that have nothing to do with ToolGate (kind
+# doesn't expose its scheduler or etcd), which would bury the two alerts that
+# matter here.
+defaultRules:
+  create: false
+kubeApiServer:
+  enabled: false
+kubelet:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+coreDns:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeProxy:
+  enabled: false
+
+prometheus:
+  prometheusSpec:
+    image:
+      sha: 733d21052814f68f8d65a336342f7f6e946a9c0575cf5a61da8a5f81dec9dba7 # v3.17.0-distroless
+    # Every 15 seconds instead of the default 30, so the panels move soon
+    # after traffic starts. The alert rules are checked as often.
+    scrapeInterval: 15s
+    evaluationInterval: 15s
+    # A laptop cluster only needs today's numbers.
+    retention: 1d
+    # Left at the defaults on purpose: Prometheus only reads ServiceMonitors
+    # and PrometheusRules labelled release: monitoring. The ToolGate chart
+    # adds that label (monitoring.release in its values.yaml).
+
+alertmanager:
+  alertmanagerSpec:
+    image:
+      sha: 5d57a25a99ac084a36319709404298a93cfe6f04b676724828457059aeb82983 # v0.35.1-distroless
+
+prometheusOperator:
+  image:
+    sha: a723905fc35f36f63aad2cfbf2487d284fc0f5250ab64995581798a4750aabb0 # v0.96.0
+  prometheusConfigReloader:
+    image:
+      sha: 02d6d5a3370df886addab82bc6c117c7b103899964e886d919a12bdd3a775a2d # v0.96.0
+  # The webhook checks every PrometheusRule before it is stored, so a broken
+  # alert rule fails "helm upgrade" instead of being dropped later. This job
+  # makes its TLS certificate.
+  admissionWebhooks:
+    patch:
+      image:
+        sha: 47ee819f8729d47e80fb1b030e1e28e751b78e77422192bbc929dc87ab01136d # 1.11.4
+
+grafana:
+  image:
+    sha: f7c88e29d25c4fa73c4fdce494830fa7141a7ade75d1afcb03df277590eddf4c # 13.4.1-distroless
+  defaultDashboardsEnabled: false
+  # The admin password comes from a Secret that k8s/up.sh makes from .env,
+  # like every other password, so it is not in this file or in Helm's history.
+  admin:
+    existingSecret: grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+  # Grafana loads every ConfigMap labelled grafana_dashboard: "1", in any
+  # namespace (the chart's default). The ToolGate chart ships its dashboard
+  # that way.
+  sidecar:
+    image:
+      sha: 938a2115249efe1b4505444844760222303ea0965f6a640944f83612c819006a # 2.20.0
+    dashboards:
+      enabled: true
