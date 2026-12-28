@@ -27,6 +27,19 @@ imageIds: {}
 # use the same number. A tool server can't use it as its own port.
 metricsPort: 9000
 
+# Prometheus collection and alert rules (Step 10). k8s/up.sh installs
+# kube-prometheus-stack as the release "monitoring" first, because the
+# ServiceMonitor and PrometheusRule types come from it. Its Prometheus only
+# reads objects labelled release: <its release name>, so that label is set
+# from here; a wrong value fails silently (no numbers, no alerts).
+monitoring:
+  enabled: true
+  release: monitoring
+  # The two alerts in templates/monitoring.yaml. See docs/runbook.md.
+  latencyAlertSeconds: 0.5
+  errorAlertRatio: 0.05
+  alertFor: 2m
+
 # The tool servers. For each entry the chart makes a Deployment and a
 # Service, and adds the server to the gateway's settings as
 # http://<name>:<port>/mcp. Adding a tool server is one new entry here and
