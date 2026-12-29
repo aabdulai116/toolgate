@@ -4,7 +4,7 @@
 
 ToolGate is a gateway that sits between AI agents and the tool servers they use over MCP (Model Context Protocol). Agents connect to one address instead of to every tool server. The gateway checks each agent's key, shows it only the tools it may use, limits how fast it can call them, and records every call in an audit log.
 
-**Status: work in progress, Step 10 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. GitHub Actions tests every change and publishes the images. It also runs on a local Kubernetes cluster (kind), with two gateway copies, installed by a Helm chart with one command, and CI tests it there too. On the cluster, Prometheus collects the gateway's and the Java services' numbers, a Grafana dashboard shows them, and two alerts with a runbook cover slow and failing calls. The full plan is in [docs/PRD.md](docs/PRD.md).
+**Status: work in progress, Step 11 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. GitHub Actions tests every change and publishes the images. It also runs on a local Kubernetes cluster (kind), installed by a Helm chart with one command, where an autoscaler runs 1 to 5 gateway copies that share their rate limit counts in Redis, and CI tests it there too. On the cluster, Prometheus collects the gateway's and the Java services' numbers, a Grafana dashboard shows them, and two alerts with a runbook cover slow and failing calls. A load test measured how much it handles on a laptop; see [docs/results.md](docs/results.md). The full plan is in [docs/PRD.md](docs/PRD.md).
 
 <!-- A 2 minute demo video goes here once the project is finished. -->
 
@@ -17,13 +17,14 @@ flowchart LR
     gateway --> sql["sql-server<br/>port 8002"]
     gateway --> tickets["tickets-server (Java)<br/>port 8003"]
     gateway --> audit[("Postgres<br/>audit log")]
+    gateway --> redis[("Redis<br/>rate limit counts")]
     gateway -. "reads the rules<br/>every 10 s" .-> rules[("Postgres<br/>agents, keys, rules")]
     admin["you, the admin<br/>(admin token)"] -->|REST over HTTP| adminapi["admin-api (Java)<br/>port 8090"]
     adminapi --> rules
     sql --> shop[("Postgres<br/>shop data, read only")]
 ```
 
-Each box runs in its own Docker container, started together by [docker-compose.yml](docker-compose.yml). Only the gateway and admin-api are reachable from outside, and only from this computer; the tool servers can only be reached by the gateway. The gateway, tickets-server and admin-api also serve their numbers for Prometheus (and the Java ones their health checks) on a second port that isn't published: 9000, 9003 and 9090. Redis runs too, but nothing uses it until Step 11.
+Each box runs in its own Docker container, started together by [docker-compose.yml](docker-compose.yml). Only the gateway and admin-api are reachable from outside, and only from this computer; the tool servers can only be reached by the gateway. The gateway, tickets-server and admin-api also serve their numbers for Prometheus (and the Java ones their health checks) on a second port that isn't published: 9000, 9003 and 9090. Redis holds each agent's rate limit count, so every gateway copy counts against the same limit. If Redis can't be reached, the gateway refuses tool calls rather than letting them through with no limit.
 
 The agent sees each tool with its server's name in front: `notes_search`, `notes_read`, `sql_list_tables`, `sql_query`, `tickets_search` and `tickets_get`. Which of those it sees depends on its key.
 
@@ -49,7 +50,7 @@ python3 -m venv .venv
 cp .env.example .env
 ```
 
-Fill in `.env`: the admin token and the four Postgres passwords. Make the token with the first command, and each password with the second:
+Fill in `.env`: the admin token, the four Postgres passwords and the Redis password. Make the token with the first command, and each password with the second:
 
 ```bash
 python3 -c "import secrets; print(secrets.token_hex(32))"
@@ -67,7 +68,7 @@ Build and start everything (the first build takes a few minutes):
 docker compose up --build --wait
 ```
 
-If you ran an earlier step before, your Postgres data was made without the admin tables' user. Reset it once with `docker compose down -v`, then start again.
+If you ran an earlier step before, your Postgres data was made without the admin tables' user. Reset it once with `docker compose down -v`, then start again. If your `.env` is from before Step 11, add a `REDIS_PASSWORD` line to it; Compose won't start without one.
 
 Load the two starting agents from `policy.yaml`. The script creates them through admin-api and prints a new key for each. Put the two `TOOLGATE_..._KEY` lines it prints in `.env` in place of the `tg_replace_me` lines:
 
@@ -143,10 +144,10 @@ Stop everything with `docker compose down`. Add `-v` to also delete the database
 
 ## Run the tests
 
-The Python tests need Postgres running. This also lints the code with ruff and fails if the tests cover less than 80% of it, the same as CI:
+The Python tests need Postgres and Redis running. This also lints the code with ruff and fails if the tests cover less than 80% of it, the same as CI:
 
 ```bash
-docker compose up -d --wait postgres
+docker compose up -d --wait postgres redis
 .venv/bin/ruff check .
 .venv/bin/python -m pytest -q --cov --cov-fail-under=80
 ```
@@ -166,14 +167,14 @@ export DOCKER_HOST=unix://$HOME/.colima/default/docker.sock TESTCONTAINERS_DOCKE
 
 ## Run it on Kubernetes (kind)
 
-The same parts on a local Kubernetes cluster: Postgres as a StatefulSet, everything else as Deployments, and two copies of the gateway. A Helm chart in [charts/toolgate](charts/toolgate) installs them. Needs Docker (Colima) and a `.env` as above.
+The same parts on a local Kubernetes cluster: Postgres as a StatefulSet, everything else as Deployments, and 1 to 5 copies of the gateway, set by an autoscaler. A Helm chart in [charts/toolgate](charts/toolgate) installs them. Needs Docker (Colima) and a `.env` as above.
 
 ```bash
 make tools
 make up
 ```
 
-`make tools` downloads kind v0.33.0, kubectl v1.37.4 and Helm v4.3.3 into `.tools/bin` (nothing system-wide) and checks each against a SHA-256 written in the script. `make up` builds the images, creates the cluster, loads the images into it, makes the Secrets from `.env`, installs Prometheus, Grafana and Alertmanager (next section), and installs the chart with `helm upgrade --install`. It can be run again at any time, for example after rebuilding an image.
+`make tools` downloads kind v0.33.0, kubectl v1.37.4 and Helm v4.3.3 into `.tools/bin` (nothing system-wide) and checks each against a SHA-256 written in the script. `make up` builds the images, creates the cluster, loads the images into it, makes the Secrets from `.env`, installs metrics-server (which the autoscaler reads CPU use from) and Prometheus, Grafana and Alertmanager (below), and installs the chart with `helm upgrade --install`. It can be run again at any time, for example after rebuilding an image.
 
 The cluster with its monitoring used about 3 GB of Docker's memory when measured. With Colima's 6 GB, stop the Compose stack first (`docker compose stop`; `docker compose start` brings it back with its data).
 
@@ -259,13 +260,30 @@ To remove the cluster and its helpers:
 make down
 ```
 
-Known gap until Step 11: each gateway copy keeps its own rate limit counts, so an agent whose calls are spread over both copies gets up to twice its limit.
+### Load test
+
+[Locust](https://locust.io) runs inside the cluster as a Kubernetes Job and sends fake agents at the gateway: most list tools and call all six, a few try a tool they aren't allowed. Every answer is checked, not only its HTTP status. Build the image once, then give the number of agents and minutes:
+
+```bash
+docker compose build loadtest
+k8s/loadtest.sh 50 3
+```
+
+The first run adds two load-test agents with very high limits through admin-api ([k8s/loadtest-agents.yaml](k8s/loadtest-agents.yaml)) and keeps their keys in a Secret. It prints calls per second, failures, p50 and p99 as Locust saw them, the gateway's own p99 from Prometheus, and how many gateway copies the autoscaler ran. Full logs go to `.tools/loadtest/`.
+
+To check that upgrading the gateway loses no calls, this runs the load test, rebuilds the gateway image after a minute and upgrades the release while the load runs:
+
+```bash
+k8s/upgrade-under-load.sh 50 4
+```
+
+The results, with the exact commands, are in [docs/results.md](docs/results.md).
 
 ## CI/CD
 
 [.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every pull request and every push to `main`:
 
-1. **Python:** ruff, then all pytest tests against Postgres, failing under 80% coverage.
+1. **Python:** ruff, then all pytest tests against Postgres and Redis, failing under 80% coverage. This includes the test that several gateway copies share one rate limit.
 2. **Java:** `./mvnw verify` for tickets-server and admin-api, failing under 80% coverage.
 3. **Kubernetes:** checks the chart and tests the alert rules, runs `make up` on a kind cluster inside the runner, then `k8s/check.sh`: an allowed call through the front door works, a blocked one is refused, a wrong key is turned away, and Prometheus collects all of it and has both alerts.
 4. **Images**, only once Python and Java pass: builds the five images and scans each with [Trivy](https://trivy.dev), failing on any critical security hole that has a fix. On `main` it then publishes them to GitHub Container Registry as `ghcr.io/aabdulai116/toolgate-<service>:<commit>`.
@@ -276,6 +294,7 @@ Every action is pinned to a full commit SHA.
 
 - [docs/PRD.md](docs/PRD.md): the plan, in 12 steps.
 - [docs/design.md](docs/design.md): how it works and why, plus the tradeoffs.
+- [docs/results.md](docs/results.md): load test results.
 - [docs/runbook.md](docs/runbook.md): what to do when an alert fires.
 - [docs/postmortems/](docs/postmortems/): write-ups of incidents and drills.
 - [docs/ai-log.md](docs/ai-log.md): how I used an AI coding assistant, what it got wrong, and how I checked its work.

@@ -1,6 +1,6 @@
 # ToolGate design
 
-Status: Step 10 of 12. Two Python tool servers, one Java tool server, the gateway and the Java admin API exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls and writes an audit log to Postgres. It reads the agent rules from Postgres, where admin-api manages them. GitHub Actions tests every change and publishes the images. The same parts also run on a local kind cluster, with two gateway copies, installed by a Helm chart; CI starts a kind cluster and calls tools through it on every change. On the cluster, Prometheus collects numbers from the gateway and the two Java services, Grafana shows them on one dashboard, and two alert rules cover slow and failing calls. Sections marked *(planned)* describe parts that are not built yet.
+Status: Step 11 of 12. Two Python tool servers, one Java tool server, the gateway and the Java admin API exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls with counts kept in Redis, and writes an audit log to Postgres. It reads the agent rules from Postgres, where admin-api manages them. GitHub Actions tests every change and publishes the images. The same parts also run on a local kind cluster, installed by a Helm chart, where an autoscaler runs 1 to 5 gateway copies; CI starts a kind cluster and calls tools through it on every change. On the cluster, Prometheus collects numbers from the gateway and the two Java services, Grafana shows them on one dashboard, and two alert rules cover slow and failing calls. A Locust load test runs inside the cluster; its results are in `docs/results.md`. Sections marked *(planned)* describe parts that are not built yet.
 
 ## Problem
 
@@ -30,7 +30,7 @@ AI agents do work by calling tools over MCP (Model Context Protocol). When every
 | gateway | Python | built (Steps 2–3) | The single address agents use. Checks keys, filters tools, rate limits, audits, and forwards calls. Port 8000. |
 | tickets-server | Java | built (Step 4) | `search(query)` and `get(id)` over 30 sample help desk tickets. Spring Boot with Spring AI. Port 8003. |
 | postgres | (Postgres 18.7) | built (Step 5) | Holds two databases: `shop` (sample data for sql-server) and `toolgate` (the audit log). |
-| redis | (Redis 8.8.6) | running, unused | Started by Compose. The gateway's rate limit moves here in Step 11. |
+| redis | (Redis 8.8.6) | used since Step 11 | Holds the rate limit counts, shared by every gateway copy. |
 | admin-api | Java | built (Step 6) | REST API that manages agents, keys and rules in Postgres. Port 8090. |
 | audit-service | Java | *(planned, Step 12)* | Saves audit events from a Redis queue to Postgres. |
 
@@ -44,14 +44,14 @@ All servers speak MCP version 2026-07-28 over Streamable HTTP at the path `/mcp`
 - **Refreshing.** The gateway asks the servers again at most every 5 seconds. Without that limit, each `tools/list` or call to a made-up tool name made the gateway ask every server again, so one caller could flood all the tool servers. Found in the Step 2 bug hunt. The cost: a new tool on a server can take up to 5 seconds to show up.
 - **Forwarding.** A call goes to the right server with its original tool name, with a 10 second limit, and the result comes back unchanged. Errors from the tool itself pass through. A timeout, a refusal or a server that is down each become a clear error result for the agent, never a crash.
 - **MCP versions.** Agents can use either the older handshake versions or 2026-07-28. Logged during the Step 2 check: the SDK's own client used 2026-07-28, and MCP Inspector 2.18.0 used 2025-11-25. The gateway handled both. (Found in Step 4: Inspector has a per-server "Protocol Era" setting that defaults to Legacy; set it to Modern to use 2026-07-28.) Toward the tool servers the gateway always uses 2026-07-28.
-- **Known cost.** The gateway opens a fresh upstream client for every forwarded call, which costs 2 HTTP requests to the tool server per call. It keeps the code simple and stateless. Measure it in Step 11 against the 20 ms target before deciding whether to reuse connections.
+- **Known cost.** The gateway opens a fresh upstream client for every forwarded call, which costs 2 HTTP requests to the tool server per call. It keeps the code simple and stateless. In the Step 11 load test the gateway used about 8 ms of CPU per call, the largest share of the cluster's CPU; reusing connections is the first thing to try if that matters.
 
 ## The rules (Step 3)
 
 For each agent the rules hold: SHA-256 hashes of its keys, the tools it may use (patterns like `notes_*`), and its calls per minute. In Step 3 they lived in `policy.yaml`; since Step 6 they live in Postgres (see below). A request goes through four checks, in this order:
 
 1. **Key.** A small piece of code in front of the MCP server reads `Authorization: Bearer <key>` on every HTTP request. It hashes the key and compares the hash to each agent's with a comparison that takes the same time whether or not the first characters match. No key or a wrong key gets `401` before MCP ever sees the request. The MCP SDK has its own bearer token support, but it is built for OAuth and needs an OAuth server address (`issuer_url`). OAuth is a stretch goal in the PRD, so we check keys ourselves.
-2. **Rate limit.** Each agent has a token bucket in the gateway's memory: it holds up to `calls_per_minute` tokens and refills at that rate. Every tool call takes a token, **including calls that end up blocked**, so an agent can't guess hidden tool names without limit. An empty bucket gets "rate limit reached ... slow down".
+2. **Rate limit.** Each agent has a token bucket: it holds up to `calls_per_minute` tokens and refills at that rate. Since Step 11 the bucket lives in Redis (see "Shared rate limits" below); before that it was in each gateway's memory. Every tool call takes a token, **including calls that end up blocked**, so an agent can't guess hidden tool names without limit. An empty bucket gets "rate limit reached ... slow down".
 3. **Permission.** The tool list an agent gets shows only the tools it may use. Every call is checked again before it's forwarded, so guessing a hidden tool's name doesn't help. A hidden tool and a made-up name get the same "not permitted" answer, so the reply doesn't reveal which hidden tools exist.
 4. **Forward**, as in Step 2.
 
@@ -61,7 +61,7 @@ For each agent the rules hold: SHA-256 hashes of its keys, the tools it may use 
 
 **Known gaps (accepted for now):**
 - Requests with a wrong key aren't rate limited, because there's no agent to count them against. Each one also writes an audit row, so a flood of bad requests can grow the audit log. Guessing a key is not practical, but the flood is. Not addressed in Step 8 (the PRD's Step 8 doesn't cover it); a limit per caller address at the front door is one option for later.
-- The rate limit lives in one gateway's memory. It resets on restart, and two gateway copies each keep their own count. Measured on kind in Step 8: the reader agent (30 calls a minute) got 60 of 60 calls through the front door, and 30 of 60 when all calls went to one copy. The PRD fixes this in Step 11.
+- (Fixed in Step 11.) The rate limit lived in one gateway's memory, so two copies each kept their own count: in Step 8 the reader agent (30 calls a minute) got 60 of 60 calls through the front door. With the count in Redis, the same test gave 32 of 60.
 - If writing an audit row fails, the gateway logs the error and still returns the call's result. The call has already happened by then, so failing it would not undo it. A broken audit log at startup stops the gateway with a clear error.
 - The audit log grows without limit. Step 12 puts a queue in front of it.
 - Changing an agent's rate limit keeps the tokens it has saved, up to the new limit. Lowering a limit takes effect at once; raising it lets the bucket fill at the new rate rather than filling it at once.
@@ -152,15 +152,15 @@ Choices:
 
 ## Kubernetes on kind (Steps 8 and 9)
 
-Everything runs in the `toolgate` namespace. In Step 8 it was one plain YAML file per part; since Step 9 a Helm chart, `charts/toolgate`, makes them (see "The Helm chart" below). `k8s/up.sh` makes the rest from the real files, before it installs the chart: the `toolgate-db` ConfigMap from `db/` and the `toolgate-secrets` Secret from five values in `.env`.
+Everything runs in the `toolgate` namespace. In Step 8 it was one plain YAML file per part; since Step 9 a Helm chart, `charts/toolgate`, makes them (see "The Helm chart" below). `k8s/up.sh` makes the rest from the real files, before it installs the chart: the `toolgate-db` ConfigMap from `db/` and the `toolgate-secrets` Secret from six values in `.env` (Step 11 added `REDIS_PASSWORD`).
 
 | Part | Kind | Copies | Notes |
 |---|---|---|---|
 | postgres | StatefulSet + headless Service | 1 | 1 Gi disk of its own; `db/init.sh` sets it up on first start, as in Compose |
-| redis | Deployment | 1 | Not used until Step 11 |
+| redis | Deployment | 1 | Rate limit counts (since Step 11); password from the Secret |
 | notes, sql, tickets | Deployment | 1 each | No route from outside |
 | admin-api | Deployment | 1 | No route from outside; reached with `kubectl port-forward` |
-| gateway | Deployment | 2 | The only part behind the front door |
+| gateway | Deployment | 1 to 5 | The only part behind the front door; the autoscaler sets the count (since Step 11) |
 
 - **Same locks as Compose** for our four services: user 10001, read-only files, no Linux capabilities, no privilege escalation, plus the default seccomp profile. Each pod also gets no Kubernetes API token (`automountServiceAccountToken: false`), and `enableServiceLinks: false`, so Kubernetes doesn't add variables like `REDIS_PORT` that can clash with settings programs read.
 - **Probes.** Python services: `/healthz` for readiness and liveness. Java services: Spring Boot's `/actuator/health/liveness` and `/readiness` (on the `metrics` port since Step 10), with a startup probe allowing 60 seconds. Postgres: `pg_isready` over TCP, so it isn't ready until the first-start scripts finish. Bug found: admin-api's token check only let `/actuator/health` through, so Kubernetes' liveness probe got 401 and kept restarting a healthy admin-api. Fixed by allowing the two probe paths exactly (still GET only, still refusing path tricks), with a test that failed first.
@@ -182,7 +182,7 @@ The PRD's plan: Gateway API, served by cloud-provider-kind. Two problems came up
 - **Tool servers are a list.** Each entry in `toolServers` (name, image, port, `python` or `spring`, and optional variables) becomes a Deployment, a Service and a line in the gateway's `toolgate.yaml`, which the chart now builds instead of reading `toolgate.compose.yaml`. The chart sets `PORT` from the entry, so the port in `values.yaml` is the one the program listens on. Adding a server is one entry and `helm upgrade`: tested by adding `wiki` (a second notes-server on port 8004); its tools appeared for an agent allowed `wiki_*` and were refused for the reader, and `helm rollback` removed it again.
 - **The gateway notices a new list.** It reads `toolgate.yaml` once, when it starts, so the gateway's pods carry a checksum of that ConfigMap. A changed list changes the checksum, and `helm upgrade` replaces the two gateway pods one at a time (Kubernetes' default for two copies: one new pod first, then one old pod removed). Tested: 52 calls during such an upgrade, 0 failed. An upgrade with no changes replaces nothing (tested).
 - **Mistakes stop the install.** The chart refuses a tool server list the gateway couldn't use, with a clear message: a bad or repeated name, a name another part already has, a missing image, a bad port, an unknown runtime, or an empty list. `k8s/check-chart.sh` tries each one. The empty list was a bug found in the bug hunt: the chart accepted it, `helm upgrade` reported success, and the gateway would have refused to start.
-- **Secrets stay out of Helm.** Helm keeps every revision's values and objects in the cluster for `helm rollback`, so the passwords never go through it: `up.sh` makes the Secret with kubectl, and the chart only names it. Checked: none of the five values appear in any release record.
+- **Secrets stay out of Helm.** Helm keeps every revision's values and objects in the cluster for `helm rollback`, so the passwords never go through it: `up.sh` makes the Secret with kubectl, and the chart only names it. Checked: none of the five values appear in any release record (Step 9).
 - **Fixed names.** Objects are called `gateway`, `postgres` and so on, not `<release>-gateway`, because the services find each other by those names, as in Compose. So there is one ToolGate per namespace.
 - **Uninstall keeps the data.** `helm uninstall` leaves the Postgres disk (Kubernetes keeps a StatefulSet's disks), the Secret and the `toolgate-db` ConfigMap. Tested: after uninstall and `make up`, the old keys still worked.
 - **Our own Postgres and Redis templates**, from the official images, as the PRD says, instead of Bitnami's charts.
@@ -222,11 +222,46 @@ flowchart LR
 - **Known gap.** Alertmanager has no receiver: alerts show on its page and go nowhere else (see `docs/postmortems/2026-12-28-sql-server-down.md`).
 - **The drill.** With sql-server scaled to zero, `ToolGateFailingCalls` went pending after about 30 seconds and fired 2.5 minutes after the break. Latency didn't move, because refused connections fail fast; only the error alert catches that kind of outage.
 
+## Scaling and load (Step 11)
+
+### Shared rate limits
+
+- **Where.** Each agent's bucket is a Redis hash, `toolgate:rate:<agent>`, with the tokens left, the time of the last call and the capacity. A small Lua script reads it, refills it, takes a token and writes it back. Redis runs a script all at once, so two gateway copies can't both take the last token. Tested with 50 calls at once from 5 copies for an agent allowed 20: 20 or 21 got through. The same test against a version that read and wrote in two steps let all 50 through.
+- **Clock.** The script uses Redis's own clock (`TIME`), so copies with slightly different clocks still agree. Tests pass their own time instead.
+- **Cleanup.** Each key expires 61 seconds after the agent's last call. Any bucket is full again after 60 seconds, so a missing key and an old one mean the same thing.
+- **When Redis is down,** the gateway refuses tool calls with "the gateway can't check rate limits right now; try again shortly", logs the error, counts it in `toolgate_rate_limit_errors_total` and writes an audit row. The alternative was to let calls through with no limit, which would turn a Redis outage into an open door. Agreed with Amos. A Redis call gives up after 1 second (it was 0.5 s until the load test, below). The gateway checks Redis once when it starts and refuses to start without it, as it does for Postgres.
+- **Password.** Redis now needs a password, in Compose and on the cluster. It goes to `redis-server` on standard input, so it doesn't show in the process list. Health checks use `REDISCLI_AUTH` and look for `PONG`, because `redis-cli ping` exits 0 even when the password is wrong (checked).
+
+### Resources and the autoscaler
+
+- **Requests and limits** for every container are in `values.yaml`. They started from `kubectl top` at idle and were adjusted after the load test. `k8s/check-chart.sh` fails if any container in the chart lacks a CPU or memory request or limit.
+- **The gateway's CPU request** is 250m. It started at 100m, and the autoscaler then ran 5 copies at only 25 calls a second, because each call costs the gateway about 8 ms of CPU.
+- **Java** gets `-XX:MaxRAMPercentage=75`. By default the JVM uses only a quarter of the container's memory limit for its heap.
+- **metrics-server** v0.9.2, installed by `up.sh`, its manifest checked by SHA-256 and its image pinned by digest. It runs with `--kubelet-insecure-tls`, because kind's kubelet certificates aren't signed for the node's address. That flag is for a local cluster only.
+- **The autoscaler** (`HorizontalPodAutoscaler`) keeps the gateway between 1 and 5 copies, adding copies above 70% of the CPU request. With it on, the chart leaves out the Deployment's `replicas`, so a `helm upgrade` doesn't reset the count the autoscaler chose.
+- **Health checks** wait 2 seconds (readiness) and 5 seconds (liveness) instead of Kubernetes' 1 second. Under load, with every CPU busy, many healthy pods missed the 1-second limit at the same moment.
+
+### Load test
+
+- `loadtest/locustfile.py` with Locust 2.49.0, run by `k8s/loadtest.sh USERS MINUTES` as a Kubernetes Job in headless mode, aimed at the gateway's Service inside the cluster. Nine in ten fake agents are analysts that list tools and call all six; one in ten is a reader that also tries `sql_query`, which must be refused. Every answer is checked, not just its HTTP status: a wrong tool list, a tool error or a refusal for the wrong reason counts as a failure.
+- The load test uses two agents of its own (`k8s/loadtest-agents.yaml`) with a limit of 100,000 calls a minute, so the test measures the gateway rather than its rate limit. Their keys are made once and kept in a Secret.
+- `k8s/loadtest.sh` also records how many gateway copies were ready and asks Prometheus for the gateway's own p99, so the client's view and the server's view can be compared.
+- The numbers describe a laptop: kind on one node in a 4-CPU, 6 GB Colima VM, with the load test running on the same CPUs. Results are in `docs/results.md`.
+
+### Rolling upgrades without failed calls
+
+A plain rolling upgrade of the gateway under 50 agents failed 24 calls. Two things fixed it:
+
+- **Lame duck mode.** On SIGTERM, uvicorn (0.58) keeps serving for 5 seconds, still accepting new connections, while every answer tells the client to close its connection (`timeout_lame_duck`). Kubernetes takes the pod out of the Service at the same moment, but that takes a moment to reach everyone, and a client that reuses its connection would keep sending calls to the old copy. Within the 5 seconds each client reconnects and reaches a copy that is staying. A `preStop` sleep alone got the failures down to 1, a connection that the old copy closed just as a call was sent on it.
+- **A shutdown limit.** After the 5 seconds, uvicorn waits up to 20 seconds for calls in progress (`timeout_graceful_shutdown`), longer than the 10-second limit for a tool call. The pod's `terminationGracePeriodSeconds` is 35.
+
+`k8s/upgrade-under-load.sh` runs the load test, rebuilds the gateway image after a minute and runs `up.sh` (`helm upgrade`), then checks every old copy was replaced.
+
 ## Tradeoffs
 
 **1. Python for the gateway, Java for three services.** Python is the language I already know, and the MCP docs list its SDK as Tier 1 (the Java SDK is Tier 2), so the gateway, the core of the project, gets built without also learning a new language. Java was named in 10 of the 16 internship postings I read, so the tickets server, admin API and audit service are in Java. The cost is two toolchains (pip and Maven), two test setups and two sets of Docker images. It also proves something useful: the gateway only speaks MCP, so it doesn't care what language a tool server uses.
 
-**2. Tool servers stay separate from the gateway.** Each tool server is its own program, and only the gateway talks to them. A slow or crashing tool server can't take down the gateway or the other servers, each can be scaled and deployed on its own, and adding one is a settings change. The cost is an extra network hop on every call, and one more program to run per tool server. The PRD sets a target of under 20 ms added per call at p99; it gets measured in Step 11.
+**2. Tool servers stay separate from the gateway.** Each tool server is its own program, and only the gateway talks to them. A slow or crashing tool server can't take down the gateway or the other servers, each can be scaled and deployed on its own, and adding one is a settings change. The cost is an extra network hop on every call, and one more program to run per tool server. The PRD sets a target of under 20 ms added per call at p99; see `docs/results.md`.
 
 **3. Tests need a running Postgres.** The tests use the same Postgres as the real system, so they can't pass with SQLite while the real thing breaks, and the read only rules are tested against Postgres itself. The cost: `docker compose up -d postgres` before `pytest`, and CI will need a Postgres service (Step 7).
 
@@ -270,3 +305,9 @@ flowchart LR
 - **Step 10:** "calls that fail" in the error alert means forwarded calls that failed (unavailable, timeout, rejected); blocked calls and tool errors are not failures of the system. Agreed with Amos.
 - **Step 10:** most of kube-prometheus-stack is turned off to fit a 6 GB VM and to keep unrelated built-in alerts out; the cost is no node or Kubernetes-object numbers (for example, no "deployment has no ready pods" alert).
 - **Step 10:** the dashboard lives in `dashboards/` as the PRD asks and is loaded by `up.sh`, instead of inside the chart folder where Helm could read it directly.
+- **Step 11:** when Redis can't be reached, tool calls are refused, not let through without a limit. Agreed with Amos.
+- **Step 11:** the latency target for the load test is p99 under 500 ms, the same line as the `ToolGateSlowCalls` alert. Agreed with Amos.
+- **Step 11:** the load test uses its own agents with very high limits, so it measures the gateway rather than the rate limiter.
+- **Step 11:** the rate limit uses Redis's clock, not each gateway's, so copies agree on time.
+- **Step 11:** zero-loss upgrades use uvicorn's built-in lame duck mode instead of a `preStop` sleep. It covers the same gap and also moves clients off connections they keep open.
+
