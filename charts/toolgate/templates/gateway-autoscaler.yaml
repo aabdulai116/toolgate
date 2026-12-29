@@ -5,6 +5,17 @@ down. "Busy" is CPU use as a share of the CPU each copy requests
 installs.
 */ -}}
 {{- if .Values.gateway.autoscaling.enabled }}
+{{- $scaling := .Values.gateway.autoscaling }}
+{{- if lt (int $scaling.minReplicas) 1 }}
+{{- fail "gateway.autoscaling.minReplicas must be at least 1" }}
+{{- end }}
+{{- if lt (int $scaling.maxReplicas) (int $scaling.minReplicas) }}
+{{- fail "gateway.autoscaling.maxReplicas must be at least minReplicas" }}
+{{- end }}
+{{- /* Above 100 is allowed: a pod can use more CPU than it requests, up to its limit. */}}
+{{- if lt (int $scaling.cpuUtilization) 1 }}
+{{- fail "gateway.autoscaling.cpuUtilization must be at least 1" }}
+{{- end }}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
