@@ -11,7 +11,7 @@ FROM python:3.14.11-slim-trixie@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0
 RUN useradd --system --uid 10001 --no-create-home toolgate
 COPY --from=build /opt/venv /opt/venv
 WORKDIR /app
-COPY loadtest/locustfile.py loadtest/mcp_calls.py ./
+COPY loadtest/locustfile.py loadtest/mcp_calls.py loadtest/added_latency.py ./
 ENV PATH=/opt/venv/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
