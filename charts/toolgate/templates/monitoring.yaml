@@ -85,12 +85,19 @@ spec:
             description: 'The slowest 1 in 100 tool calls took {{ "{{" }} $value | humanizeDuration {{ "}}" }} over the last minute.'
             runbook: docs/runbook.md, "ToolGateSlowCalls"
         # Failed means the tool server couldn't be reached, timed out or
-        # refused the request. Blocked calls are the gateway doing its job, and
-        # tool_error is the tool saying the input was wrong, so neither counts.
-        # With no traffic both sides are 0 and the result is empty: no alert.
+        # refused the request, or the gateway refused the call because it
+        # couldn't reach Redis to check the rate limit (Step 11). Blocked calls
+        # are the gateway doing its job, and tool_error is the tool saying the
+        # input was wrong, so neither counts. "or vector(0)" because a kind of
+        # failure that never happened has no numbers at all, and adding
+        # nothing to a number gives nothing. With no traffic the bottom is
+        # empty and so is the result: no alert.
         - alert: ToolGateFailingCalls
           expr: |
-            sum(rate(toolgate_upstream_errors_total{kind!="tool_error"}[1m]))
+            (
+              (sum(rate(toolgate_upstream_errors_total{kind!="tool_error"}[1m])) or vector(0))
+              + (sum(rate(toolgate_rate_limit_errors_total[1m])) or vector(0))
+            )
               / sum(rate(toolgate_tool_calls_total{outcome!="blocked"}[1m]))
               > {{ .Values.monitoring.errorAlertRatio }}
           for: {{ .Values.monitoring.alertFor }}

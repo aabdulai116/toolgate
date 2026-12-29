@@ -214,8 +214,8 @@ flowchart LR
 - **Java metrics.** Micrometer's Prometheus registry (1.18.1, from Spring Boot's list) adds JVM and HTTP request numbers to tickets-server and admin-api. No custom metrics: the gateway already counts every tool call.
 - **Alerts** (`templates/monitoring.yaml`, thresholds in `values.yaml`):
   - `ToolGateSlowCalls`: p99 of forwarded calls above 500 ms for 2 minutes (warning).
-  - `ToolGateFailingCalls`: more than 5% of forwarded calls failing for 2 minutes (critical). Failing means `unavailable`, `timeout` or `rejected`. Blocked calls are left out of both sides of the ratio, so a flood of blocked calls can't hide real failures; `tool_error` is left out because it is the agent's input, not an outage. With no traffic the ratio has no value and nothing fires.
-  - Both are tested with `promtool test rules` (`k8s/alert-rules-test.yaml`, seven cases). Each rule was broken on purpose once to check the tests catch it.
+  - `ToolGateFailingCalls`: more than 5% of forwarded calls failing for 2 minutes (critical). Failing means `unavailable`, `timeout` or `rejected`, and since Step 11 also calls refused because Redis couldn't be reached (found in the Step 11 bug hunt: those calls never reach a tool server, so a Redis outage failed every call and the alert stayed quiet). Blocked calls are left out of both sides of the ratio, so a flood of blocked calls can't hide real failures; `tool_error` is left out because it is the agent's input, not an outage. With no traffic the ratio has no value and nothing fires.
+  - Both are tested with `promtool test rules` (`k8s/alert-rules-test.yaml`, eight cases). Each rule was broken on purpose once to check the tests catch it.
 - **Dashboard.** `dashboards/toolgate.json`, four panels, with the Prometheus data source as a variable so the file imports into any Grafana. A chart can only read its own folder, so `up.sh` loads the file as a ConfigMap that Grafana's sidecar picks up. Grafana's stored copy matched the file except for the `id` Grafana assigns.
 - **Checks.** `k8s/check.sh` asks Prometheus, through a port-forward, whether the gateway, admin-api and tickets-server targets are up, whether both alerts are loaded and whether the calls it just made were counted. Removing the gateway ServiceMonitor's `release` label made it fail with "no healthy gateway target".
 - **Access.** Grafana, Prometheus and Alertmanager have no route from outside the cluster; they are reached with `kubectl port-forward` on 127.0.0.1. Grafana's admin password comes from `.env` through a Secret made by `up.sh`, so it isn't in any values file or in Helm's history.
@@ -310,4 +310,4 @@ A plain rolling upgrade of the gateway under 50 agents failed 24 calls. Two thin
 - **Step 11:** the load test uses its own agents with very high limits, so it measures the gateway rather than the rate limiter.
 - **Step 11:** the rate limit uses Redis's clock, not each gateway's, so copies agree on time.
 - **Step 11:** zero-loss upgrades use uvicorn's built-in lame duck mode instead of a `preStop` sleep. It covers the same gap and also moves clients off connections they keep open.
-
+- **Step 11:** calls refused because Redis is down count as failing calls in `ToolGateFailingCalls`. Otherwise a Redis outage would fail every call with no alert.

@@ -33,8 +33,9 @@ gateway, the panels show nothing and the alerts can't be trusted either way.
 **What it means.** More than 5% of the tool calls that the gateway sent to a
 tool server failed, for 2 minutes in a row. Failed means the tool server
 couldn't be reached (`unavailable`), didn't answer within 10 seconds
-(`timeout`), or refused the request (`rejected`). Agents are getting errors
-instead of answers.
+(`timeout`), or refused the request (`rejected`). Since Step 11 it also
+counts calls the gateway refused because it couldn't reach Redis to check the
+rate limit. Agents are getting errors instead of answers.
 
 Not counted: blocked calls (the gateway refusing an agent is the gateway
 working) and `tool_error` (the tool said the agent's input was wrong). Those
@@ -45,7 +46,8 @@ Severity: critical.
 **How to check.**
 
 1. Grafana, ToolGate dashboard, **Upstream errors** panel. The legend says
-   which server and which kind. Usually it is one server.
+   which server and which kind. Usually it is one server. If the panel is
+   empty but the alert fires, it is Redis: go to step 6.
 2. Is that server running?
 
    ```bash
@@ -70,6 +72,17 @@ Severity: critical.
    ```bash
    kubectl -n toolgate logs deployment/gateway --tail 50 | grep -E "could not reach|timed out|rejected"
    ```
+6. Redis. The gateway logs "rate limit check failed ... cannot reach Redis"
+   for every call it refuses, and Prometheus counts them in
+   `toolgate_rate_limit_errors_total`:
+
+   ```bash
+   kubectl -n toolgate logs deployment/gateway --tail 50 | grep "rate limit check failed"
+   kubectl -n toolgate get pods -l app=redis
+   ```
+
+   "Timeout" (not "Connection refused") with Redis running usually means the
+   gateway itself is short of CPU: see the load test notes in `docs/results.md`.
 
 **How to fix.**
 
@@ -79,6 +92,9 @@ Severity: critical.
   `helm -n toolgate history toolgate` and `helm -n toolgate rollback toolgate <revision>`.
 - Postgres down (sql-server only): fix Postgres first; sql-server recovers by
   itself on the next call.
+- Redis down: `kubectl -n toolgate rollout restart deployment/redis`. The
+  gateway needs no restart; calls work again as soon as Redis answers. Rate
+  limit counts start fresh, so agents get a full bucket.
 - No change needed in the gateway: it keeps the server's tool list while the
   server is down and forwards to it again as soon as it answers.
 
