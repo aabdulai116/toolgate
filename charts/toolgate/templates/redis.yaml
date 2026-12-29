@@ -1,7 +1,7 @@
 {{- /*
-Redis, from the official image. Not used yet: the gateway moves its rate
-limit counts here in Step 11. It keeps nothing on disk, so a Deployment is
-enough.
+Redis, from the official image. It holds the gateway copies' shared rate
+limit counts. Nothing in it needs to survive a restart (an agent's bucket just
+starts full again), so it keeps nothing on disk and a Deployment is enough.
 */ -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -27,17 +27,27 @@ spec:
       containers:
         - name: redis
           image: {{ .Values.redis.image }}
-          command: ["redis-server", "--save", "", "--appendonly", "no"]
+          env:
+            {{- include "toolgate.secretEnv" (list . "REDIS_PASSWORD") | nindent 12 }}
+            # For redis-cli in the probes below.
+            - name: REDISCLI_AUTH
+              value: $(REDIS_PASSWORD)
+          # The password goes in on stdin, so it isn't in the process list.
+          command:
+            - sh
+            - -c
+            - printf 'requirepass %s\n' "$REDIS_PASSWORD" | redis-server - --save "" --appendonly no
           ports:
             - name: redis
               containerPort: 6379
+          # redis-cli exits 0 even on an error reply, so check for PONG.
           readinessProbe:
             exec:
-              command: ["redis-cli", "ping"]
+              command: ["sh", "-c", "redis-cli ping | grep -q PONG"]
             periodSeconds: 3
           livenessProbe:
             exec:
-              command: ["redis-cli", "ping"]
+              command: ["sh", "-c", "redis-cli ping | grep -q PONG"]
             periodSeconds: 10
 ---
 apiVersion: v1

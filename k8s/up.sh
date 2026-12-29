@@ -35,7 +35,7 @@ CPK_IMAGE=registry.k8s.io/cloud-provider-kind/cloud-controller-manager:v0.12.0@s
 FRONT_DOOR_NAME=toolgate-front-door
 FRONT_DOOR_IMAGE=alpine/socat:1.8.1.3@sha256:c20bdf9720e300a0bf4995b28f795e45ff76ad1ad154a659e8e5f4e8e91e9ef6
 FRONT_DOOR_PORT=${FRONT_DOOR_PORT:-8080}
-SECRET_KEYS="POSTGRES_PASSWORD GATEWAY_DB_PASSWORD SQL_READER_DB_PASSWORD ADMIN_DB_PASSWORD ADMIN_TOKEN"
+SECRET_KEYS="POSTGRES_PASSWORD GATEWAY_DB_PASSWORD SQL_READER_DB_PASSWORD ADMIN_DB_PASSWORD ADMIN_TOKEN REDIS_PASSWORD"
 # Prometheus, Grafana and Alertmanager (Step 10), from the kube-prometheus-stack
 # chart. The SHA-256 is of the chart file, and the same file is attached to
 # the chart's GitHub release; the download is refused if it differs. (Helm 4
