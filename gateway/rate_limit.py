@@ -21,8 +21,10 @@ from redis.exceptions import RedisError
 KEY_PREFIX = "toolgate:rate:"
 
 # A dead or slow Redis must not hold up a call for long: the gateway refuses
-# the call instead (see design.md).
-TIMEOUT_SECONDS = 0.5
+# the call instead (see design.md). It was 0.5 seconds until the load test:
+# with every CPU busy, the gateway itself sometimes waited longer than that
+# for its turn, so it gave up on answers Redis had already sent.
+TIMEOUT_SECONDS = 1.0
 
 # A bucket left alone for 60 seconds is full again at any rate, the same as a
 # new one, so Redis can forget it. One extra second covers rounding.

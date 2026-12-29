@@ -112,9 +112,11 @@ gateway:
     maxReplicas: 5
     cpuUtilization: 70
   # One Python process uses at most about one CPU, so a higher limit would
-  # never be reached.
+  # never be reached. The request is about what one copy used at 30 calls a
+  # second in the load test (about 8 ms of CPU per call); with 100m the
+  # autoscaler already ran 5 copies at 25 calls a second in all.
   resources:
-    requests: {cpu: 100m, memory: 128Mi}
+    requests: {cpu: 250m, memory: 128Mi}
     limits: {cpu: "1", memory: 256Mi}
   # How long to wait for one server's tool list before leaving it out.
   listTimeoutSeconds: 2

@@ -39,16 +39,21 @@ securityContext:
 
 {{/* Health checks for the Python programs, at their /healthz address. */}}
 {{- define "toolgate.pythonProbes" -}}
+# The timeouts are longer than Kubernetes' 1 second: under the load test,
+# with every CPU busy, healthy pods sometimes took over a second to answer.
+# A missed liveness check restarts the pod, so it gets the most room.
 readinessProbe:
   httpGet:
     path: /healthz
     port: http
   periodSeconds: 3
+  timeoutSeconds: 2
 livenessProbe:
   httpGet:
     path: /healthz
     port: http
   periodSeconds: 10
+  timeoutSeconds: 5
   failureThreshold: 3
 {{- end }}
 
@@ -67,16 +72,20 @@ startupProbe:
   # Up to 60 seconds to start; the probes below begin after that.
   periodSeconds: 2
   failureThreshold: 30
+# Longer timeouts than Kubernetes' 1 second, for the same reason as the
+# Python ones above.
 readinessProbe:
   httpGet:
     path: /actuator/health/readiness
     port: metrics
   periodSeconds: 3
+  timeoutSeconds: 2
 livenessProbe:
   httpGet:
     path: /actuator/health/liveness
     port: metrics
   periodSeconds: 10
+  timeoutSeconds: 5
   failureThreshold: 3
 {{- end }}
 
