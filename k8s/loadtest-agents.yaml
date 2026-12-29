@@ -1,0 +1,13 @@
+# The load test's two agents (k8s/loadtest.sh loads them through admin-api).
+# Their limits are the most admin-api allows, so the test measures the
+# gateway and the tool servers rather than how fast the rate limit refuses
+# calls. The real agents in policy.yaml allow only 30 and 60 calls a minute.
+# load-reader also checks, under load, that the gateway still refuses tools
+# an agent may not use.
+agents:
+  - name: load-analyst
+    tools: ["notes_*", "sql_*", "tickets_*"]
+    calls_per_minute: 100000
+  - name: load-reader
+    tools: ["notes_*"]
+    calls_per_minute: 100000

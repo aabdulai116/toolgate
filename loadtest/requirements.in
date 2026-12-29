@@ -1,0 +1,2 @@
+# Locust, pinned. requirements.txt is the full locked list.
+locust==2.49.0

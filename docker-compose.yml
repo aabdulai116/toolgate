@@ -147,5 +147,15 @@ services:
       timeout: 3s
       retries: 30
 
+  # The load test's image, for k8s/loadtest.sh. Only built, with
+  # "docker compose build loadtest"; the profile keeps "docker compose up"
+  # from starting it.
+  loadtest:
+    profiles: ["loadtest"]
+    build:
+      context: .
+      dockerfile: loadtest/Dockerfile
+    image: toolgate/loadtest:dev
+
 volumes:
   postgres-data:
