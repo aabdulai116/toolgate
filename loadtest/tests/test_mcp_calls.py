@@ -68,3 +68,12 @@ def test_tool_list_must_match_exactly():
     listed = reply({"tools": [{"name": "notes_read"}, {"name": "notes_search"}]})
     assert mcp_calls.judge_tool_list(200, listed, {"notes_read", "notes_search"}).ok
     assert mcp_calls.judge_tool_list(200, listed, {"notes_read"}).reason == "wrong tool list"
+
+
+def test_connection_errors_get_short_stable_names():
+    refused = ConnectionError("HTTPConnectionPool(host='gateway', port=8000): Max retries exceeded (Connection refused)")
+    assert mcp_calls.short_error(refused) == "Connection refused"
+    reset = ConnectionError("('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))")
+    assert mcp_calls.short_error(reset) == "Connection reset"
+    assert mcp_calls.short_error(ValueError("something else")) == "ValueError"
+

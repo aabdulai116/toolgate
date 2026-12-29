@@ -114,3 +114,14 @@ def judge_refused_call(status: int, text: str) -> Verdict:
         words = first_text(result).split()
         return Verdict(False, "refused for the wrong reason: " + " ".join(words[:4]))
     return Verdict(True)
+
+
+def short_error(error: BaseException) -> str:
+    """A connection error as a short, stable line, so each kind of error is
+    one line in Locust's report instead of one per call."""
+    text = str(error)
+    for known in ("Connection refused", "Connection reset", "Read timed out", "RemoteDisconnected", "timed out"):
+        if known in text:
+            return known
+    return type(error).__name__
+

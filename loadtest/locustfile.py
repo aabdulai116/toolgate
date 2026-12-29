@@ -47,6 +47,11 @@ QUERIES = [
 
 request_ids = itertools.count(1)
 
+# Without a timeout, a call sent to a gateway copy that was killed waits
+# until the network gives up (135 seconds in one run). The gateway's own
+# limit for a tool call is 10 seconds, so 30 is plenty for a working one.
+CALL_TIMEOUT_SECONDS = 30
+
 
 class McpAgent(HttpUser):
     abstract = True
@@ -58,7 +63,9 @@ class McpAgent(HttpUser):
     def list_tools(self):
         body = mcp_calls.list_tools_body(next(request_ids))
         headers = mcp_calls.headers(self.key, "tools/list")
-        with self.client.post("/mcp", data=body, headers=headers, name="tools/list", catch_response=True) as response:
+        with self.client.post(
+            "/mcp", data=body, headers=headers, name="tools/list", catch_response=True, timeout=CALL_TIMEOUT_SECONDS
+        ) as response:
             verdict = mcp_calls.judge_tool_list(response.status_code, response.text, self.tools)
             self.report(response, verdict)
 
@@ -69,7 +76,9 @@ class McpAgent(HttpUser):
             label = "refused " + tool_name
         else:
             label = tool_name
-        with self.client.post("/mcp", data=body, headers=headers, name=label, catch_response=True) as response:
+        with self.client.post(
+            "/mcp", data=body, headers=headers, name=label, catch_response=True, timeout=CALL_TIMEOUT_SECONDS
+        ) as response:
             if should_be_refused:
                 verdict = mcp_calls.judge_refused_call(response.status_code, response.text)
             else:
@@ -79,8 +88,13 @@ class McpAgent(HttpUser):
     def report(self, response, verdict):
         if verdict.ok:
             response.success()
-        else:
-            response.failure(verdict.reason)
+            return
+        reason = verdict.reason
+        # No HTTP answer at all (status 0): say what went wrong instead, for
+        # example a refused or reset connection, or the timeout above.
+        if response.status_code == 0 and response.error is not None:
+            reason = "no answer: " + mcp_calls.short_error(response.error)
+        response.failure(reason)
 
 
 class Analyst(McpAgent):
