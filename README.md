@@ -60,7 +60,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"
 python3 -c "import secrets; print(secrets.token_hex(24))"
 ```
 
-Git ignores `.env`, so the token and passwords never get committed.
+Git ignores `.env`, so the token and passwords never get committed. If you choose your own Redis password, use only letters and digits: the gateway puts it inside an address, where `/`, `#` and `?` have a meaning of their own.
 
 Build and start everything (the first build takes a few minutes):
 

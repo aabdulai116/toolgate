@@ -120,3 +120,15 @@ def test_wrong_redis_password_exits_without_showing_it(audit_database_url):
     assert_one_clear_line(result, "redis error: cannot reach Redis")
     assert "not-the-redis-password-" not in result.stderr
 
+
+
+def test_redis_password_that_breaks_the_address_exits_without_showing_it(audit_database_url):
+    # "/", "#" and "?" end the address's password part early, so the rest of
+    # the password is read as a port number. Found in the Step 11 bug hunt:
+    # the gateway crashed with a traceback that showed part of the password.
+    for marker in ("/", "#", "?"):
+        broken = f"redis://:first-part{marker}second-part@127.0.0.1:6379/0"
+        result = run_gateway({"TOOLGATE_DATABASE_URL": audit_database_url}, redis_url=broken)
+        assert_one_clear_line(result, "redis error: TOOLGATE_REDIS_URL is not a valid Redis address")
+        assert "first-part" not in result.stderr
+        assert "second-part" not in result.stderr

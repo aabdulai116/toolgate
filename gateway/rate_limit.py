@@ -109,11 +109,17 @@ def connect(redis_url: str) -> redis.asyncio.Redis:
 def check_connection(redis_url: str) -> None:
     """Asks Redis once, at startup, so a wrong address or password stops the
     gateway with one clear line instead of refusing every call later."""
-    client = redis.Redis.from_url(
-        redis_url,
-        socket_timeout=TIMEOUT_SECONDS * 4,
-        socket_connect_timeout=TIMEOUT_SECONDS * 4,
-    )
+    try:
+        client = redis.Redis.from_url(
+            redis_url,
+            socket_timeout=TIMEOUT_SECONDS * 4,
+            socket_connect_timeout=TIMEOUT_SECONDS * 4,
+        )
+    except ValueError:
+        # Usually a password with "/", "#" or "?" in it, which ends the
+        # password part of the address early. redis-py's own message quotes
+        # part of the address, and so part of the password, so it isn't shown.
+        raise RateLimitError("TOOLGATE_REDIS_URL is not a valid Redis address") from None
     try:
         client.ping()
     except RedisError as error:
