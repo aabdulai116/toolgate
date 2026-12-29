@@ -144,3 +144,13 @@ toolServers list has a mistake, instead of letting the gateway fail later.
 {{- end -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+Java uses at most a quarter of the container's memory limit for its heap by
+default, which leaves most of the limit unused. Three quarters still leaves
+room for the rest of the JVM.
+*/}}
+{{- define "toolgate.javaMemory" -}}
+- name: JAVA_TOOL_OPTIONS
+  value: -XX:MaxRAMPercentage=75
+{{- end }}

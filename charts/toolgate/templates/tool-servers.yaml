@@ -34,6 +34,8 @@ spec:
         - name: {{ $server.name }}
           image: {{ $server.image }}
           imagePullPolicy: {{ $.Values.imagePullPolicy }}
+          resources:
+            {{- $server.resources | default (index $.Values.toolServerResources $server.runtime) | toYaml | nindent 12 }}
           env:
             # Every image reads its port from PORT, so the port in
             # values.yaml is the one the program really listens on.
@@ -47,6 +49,7 @@ spec:
             {{- if eq $server.runtime "spring" }}
             - name: MANAGEMENT_PORT
               value: {{ $.Values.metricsPort | int | quote }}
+            {{- include "toolgate.javaMemory" $ | nindent 12 }}
             {{- end }}
             {{- range $key := $server.secretEnv }}
             {{- include "toolgate.secretEnv" (list $ $key) | nindent 12 }}

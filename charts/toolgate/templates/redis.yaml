@@ -27,6 +27,8 @@ spec:
       containers:
         - name: redis
           image: {{ .Values.redis.image }}
+          resources:
+            {{- toYaml .Values.redis.resources | nindent 12 }}
           env:
             {{- include "toolgate.secretEnv" (list . "REDIS_PASSWORD") | nindent 12 }}
             # For redis-cli in the probes below.

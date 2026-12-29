@@ -29,7 +29,10 @@ spec:
         - name: admin-api
           image: {{ .Values.adminApi.image }}
           imagePullPolicy: {{ .Values.imagePullPolicy }}
+          resources:
+            {{- toYaml .Values.adminApi.resources | nindent 12 }}
           env:
+            {{- include "toolgate.javaMemory" . | nindent 12 }}
             - name: ADMIN_DATABASE_URL
               value: jdbc:postgresql://postgres:5432/toolgate
             {{- include "toolgate.secretEnv" (list . "ADMIN_DB_PASSWORD") | nindent 12 }}

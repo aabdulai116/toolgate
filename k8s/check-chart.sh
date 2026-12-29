@@ -86,6 +86,39 @@ expect_refused "an entry that isn't a mapping" "must be a mapping" "  - notes"
 # The gateway won't start with no tool servers, so the chart must not install that.
 expect_refused "an empty list" "at least one tool server" "  []"
 
+# Every container needs CPU and memory requests and limits: without requests
+# the autoscaler can't work out how busy a pod is, and without limits one
+# runaway container can starve the rest of the node.
+helm template toolgate "$CHART" --namespace toolgate > "$WORK/all.yaml"
+if missing=$("$PYTHON" - "$WORK/all.yaml" <<'PYTHON_END'
+import sys
+
+import yaml
+
+missing = []
+with open(sys.argv[1]) as rendered:
+    for document in yaml.safe_load_all(rendered):
+        if not document or document.get("kind") not in ("Deployment", "StatefulSet", "DaemonSet", "Job"):
+            continue
+        pod = document["spec"]["template"]["spec"]
+        containers = pod.get("initContainers", []) + pod["containers"]
+        for container in containers:
+            resources = container.get("resources") or {}
+            for part in ("requests", "limits"):
+                amounts = resources.get(part) or {}
+                for amount in ("cpu", "memory"):
+                    if amount not in amounts:
+                        missing.append(f"{document['metadata']['name']}/{container['name']}: no {amount} {part}")
+print("\n".join(missing))
+sys.exit(1 if missing else 0)
+PYTHON_END
+); then
+  pass "every container has CPU and memory requests and limits"
+else
+  echo "$missing"
+  fail "every container has CPU and memory requests and limits"
+fi
+
 # The alert rules, as the chart renders them, against the made-up numbers in
 # k8s/alert-rules-test.yaml. promtool wants a plain rules file, so the
 # "groups" part is taken out of the PrometheusRule object first.

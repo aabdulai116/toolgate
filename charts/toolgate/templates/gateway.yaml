@@ -1,10 +1,7 @@
 {{- /*
 The ToolGate gateway, the one part agents talk to. Two copies by default:
-if one pod dies, the other keeps serving while Kubernetes replaces it.
-
-Known gap until Step 11: each copy keeps its own rate limit counts in memory,
-so an agent whose calls land on both copies gets up to about twice its limit.
-See docs/design.md.
+if one pod dies, the other keeps serving while Kubernetes replaces it. The
+copies share their rate limit counts through Redis.
 */ -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -36,6 +33,8 @@ spec:
         - name: gateway
           image: {{ .Values.gateway.image }}
           imagePullPolicy: {{ .Values.imagePullPolicy }}
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
           env:
             # Programs inside the cluster reach it as gateway:8000.
             - name: ALLOWED_HOSTS
