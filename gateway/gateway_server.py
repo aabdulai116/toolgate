@@ -263,6 +263,20 @@ def first_text(result: types.CallToolResult) -> str:
     return ""
 
 
+# When told to stop, the gateway first keeps serving for this long, still
+# taking new connections, while every answer tells the client to close its
+# connection. Kubernetes takes the copy out of the Service at the same moment,
+# but that takes a moment to reach everyone, and a client that keeps its
+# connection open would keep using this copy. Within these seconds each
+# client opens a new connection, which goes to a copy that is staying.
+LAME_DUCK_SECONDS = 5
+
+# Then it waits this long for calls already in progress. Longer than the
+# default call timeout (10 seconds), so a call that is still allowed to
+# finish can.
+GRACEFUL_SHUTDOWN_SECONDS = 20
+
+
 class Guard:
     """The agent rules, applied to each MCP request."""
 
@@ -487,7 +501,15 @@ def main() -> None:
         raise SystemExit(f"metrics error: cannot listen on port {metrics_port}: {error.strerror}") from None
     logger.info("serving metrics on port %d", metrics_port)
     logger.info("reading agent rules from Postgres every %g seconds", refresh_seconds)
-    uvicorn.run(build_app(guard, rules.current), host=listen_host(), port=port)
+    # Both shutdown limits keep the whole stop under the pod's
+    # terminationGracePeriodSeconds, after which Kubernetes kills it anyway.
+    uvicorn.run(
+        build_app(guard, rules.current),
+        host=listen_host(),
+        port=port,
+        timeout_lame_duck=LAME_DUCK_SECONDS,
+        timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_SECONDS,
+    )
 
 
 if __name__ == "__main__":
