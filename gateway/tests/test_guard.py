@@ -14,6 +14,7 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from policy import AgentPolicy, Policy, hash_key
 from rate_limit import RateLimiter
+from rate_limit import connect as connect_redis
 
 pytestmark = pytest.mark.anyio
 
@@ -29,6 +30,9 @@ class FakeClock:
 
     def __call__(self):
         return self.now
+
+    def milliseconds(self):
+        return int(self.now * 1000)
 
 
 class RecordingClient:
@@ -57,8 +61,9 @@ class RecordingClient:
 class Setup:
     """Everything one test needs: the app, its audit log and its clock."""
 
-    def __init__(self, app, audit_log, clock, upstream_calls, gateway, policy, metrics):
+    def __init__(self, app, audit_log, clock, upstream_calls, gateway, policy, metrics, rate_limiter):
         self.app = app
+        self.rate_limiter = rate_limiter
         self.metrics = metrics
         self.gateway = gateway
         self.policy = policy
@@ -82,7 +87,7 @@ class Setup:
 
 
 @pytest.fixture
-async def setup(sql_server_on_test_shop, audit_database_url):
+async def setup(sql_server_on_test_shop, audit_database_url, redis_url):
 
     upstream_calls = []
 
@@ -114,14 +119,16 @@ async def setup(sql_server_on_test_shop, audit_database_url):
     clock = FakeClock()
     audit_log = AuditLog(audit_database_url)
     gateway = Gateway(config, connect=connect)
-    guard = Guard(gateway, audit_log, RateLimiter(clock=clock))
+    rate_limiter = RateLimiter(connect_redis(redis_url), clock_ms=clock.milliseconds)
+    guard = Guard(gateway, audit_log, rate_limiter)
     app = build_app(guard, lambda: policy)
     # The MCP app starts its session manager in its lifespan, which the test
     # transport doesn't run on its own.
     starlette_app = app.app
     async with starlette_app.router.lifespan_context(starlette_app):
-        yield Setup(app, audit_log, clock, upstream_calls, gateway, policy, guard.metrics)
+        yield Setup(app, audit_log, clock, upstream_calls, gateway, policy, guard.metrics, rate_limiter)
     await audit_log.close()
+    await rate_limiter.close()
 
 
 def tool_names(listed):
@@ -355,7 +362,7 @@ async def test_every_call_gets_exactly_one_audit_row(setup):
 
 
 async def test_guard_refuses_a_call_with_no_agent(setup, tmp_path):
-    guard = Guard(Gateway(GatewayConfig([], 1, 1)), setup.audit_log)
+    guard = Guard(Gateway(GatewayConfig([], 1, 1)), setup.audit_log, setup.rate_limiter)
     result = await guard.call_tool(None, "notes_search", {})
     assert result.is_error
     assert (await setup.rows())[-1]["reason"] == "missing key"
@@ -411,7 +418,7 @@ async def test_healthz_path_doesnt_open_other_paths(setup):
 
 async def test_calls_still_work_while_the_audit_database_is_down(setup):
     down = AuditLog("postgresql://toolgate_gateway:x@127.0.0.1:1/toolgate")
-    guard = Guard(setup.gateway, down)
+    guard = Guard(setup.gateway, down, setup.rate_limiter)
     reader = setup.policy.find_agent(READER_KEY)
     result = await guard.call_tool(reader, "notes_search", {"query": "failover"})
     assert not result.is_error
@@ -533,7 +540,7 @@ async def test_first_call_on_a_fresh_gateway_gets_its_real_tool_label(setup):
     # from after the call, when the gateway has looked the tool up, or the
     # first calls after every restart would all be counted as "unknown".
     fresh = Gateway(setup.gateway.config, connect=setup.gateway.connect)
-    guard = Guard(fresh, setup.audit_log)
+    guard = Guard(fresh, setup.audit_log, setup.rate_limiter)
     reader = setup.policy.find_agent(READER_KEY)
     await guard.call_tool(reader, "notes_search", {"query": "failover"})
     value = guard.metrics.registry.get_sample_value(
@@ -544,7 +551,7 @@ async def test_first_call_on_a_fresh_gateway_gets_its_real_tool_label(setup):
 
 async def test_metrics_still_count_while_the_audit_database_is_down(setup):
     down = AuditLog("postgresql://toolgate_gateway:x@127.0.0.1:1/toolgate")
-    guard = Guard(setup.gateway, down)
+    guard = Guard(setup.gateway, down, setup.rate_limiter)
     reader = setup.policy.find_agent(READER_KEY)
     await guard.call_tool(reader, "notes_search", {"query": "failover"})
     value = guard.metrics.registry.get_sample_value(
@@ -552,3 +559,28 @@ async def test_metrics_still_count_while_the_audit_database_is_down(setup):
     )
     assert value == 1
     await down.close()
+
+
+async def test_calls_are_refused_while_redis_is_down(setup):
+    # Without Redis nobody knows whether the agent is over its limit. The call
+    # is refused, never sent on, and the refusal is audited and counted.
+    down = RateLimiter(connect_redis("redis://127.0.0.1:1/0"))
+    guard = Guard(setup.gateway, setup.audit_log, down, setup.metrics)
+    analyst = setup.policy.find_agent(ANALYST_KEY)
+    # So the call is counted under its real name, not "unknown".
+    await setup.gateway.list_tools()
+    result = await guard.call_tool(analyst, "notes_read", {"name": "glossary"})
+    await down.close()
+    assert result.is_error
+    assert "can't check rate limits" in result.content[0].text
+    assert setup.upstream_calls == []
+    rows = await setup.rows()
+    assert len(rows) == 1
+    assert rows[0]["outcome"] == "error"
+    assert rows[0]["reason"] == "rate limit check unavailable"
+    assert setup.metrics.registry.get_sample_value("toolgate_rate_limit_errors_total") == 1
+    calls = setup.metrics.registry.get_sample_value(
+        "toolgate_tool_calls_total", {"agent": "analyst", "tool": "notes_read", "outcome": "error"}
+    )
+    assert calls == 1
+

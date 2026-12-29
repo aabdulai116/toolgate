@@ -48,13 +48,14 @@ jobs:
       - name: Lint with ruff
         run: ruff check .
 
-      # The tests use the same Postgres, built by the same db/init.sh, as
-      # docker-compose.yml. The passwords exist only for this run.
+      # The tests use the same Postgres, built by the same db/init.sh, and
+      # the same Redis as docker-compose.yml. The passwords exist only for
+      # this run.
       - name: Make a .env for this run
         run: scripts/make-test-env.sh
 
-      - name: Start Postgres
-        run: docker compose up -d --wait postgres
+      - name: Start Postgres and Redis
+        run: docker compose up -d --wait postgres redis
 
       - name: Test with coverage
         run: python -m pytest -q --cov --cov-report=term --cov-fail-under=80

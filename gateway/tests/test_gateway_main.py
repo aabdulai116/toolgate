@@ -4,14 +4,18 @@ import subprocess
 import sys
 from pathlib import Path
 
-from conftest import postgres_conninfo
+from conftest import postgres_conninfo, test_redis_url
 
 GATEWAY_SCRIPT = Path(__file__).parents[1] / "gateway_server.py"
 COMMON_FOLDER = Path(__file__).parents[2] / "common"
 
 
-def run_gateway(env):
-    full_env = {"PATH": "", "PYTHONPATH": str(COMMON_FOLDER)}
+def run_gateway(env, redis_url=None):
+    # A working Redis unless a test says otherwise, so each test reaches the
+    # step it is about.
+    if redis_url is None:
+        redis_url = test_redis_url()
+    full_env = {"PATH": "", "PYTHONPATH": str(COMMON_FOLDER), "TOOLGATE_REDIS_URL": redis_url}
     full_env.update(env)
     return subprocess.run(
         [sys.executable, str(GATEWAY_SCRIPT)],
@@ -95,3 +99,24 @@ def test_metrics_port_already_taken_exits_with_one_clear_line(audit_database_url
         port = taken.getsockname()[1]
         result = run_gateway({"TOOLGATE_DATABASE_URL": audit_database_url, "METRICS_PORT": str(port)})
     assert_one_clear_line(result, f"metrics error: cannot listen on port {port}")
+
+
+def test_missing_redis_setting_exits_with_one_clear_line(audit_database_url):
+    result = run_gateway({"TOOLGATE_DATABASE_URL": audit_database_url}, redis_url="")
+    assert_one_clear_line(result, "redis error: set TOOLGATE_REDIS_URL")
+
+
+def test_unreachable_redis_exits_with_one_clear_line(audit_database_url):
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        free = probe.getsockname()[1]
+    result = run_gateway({"TOOLGATE_DATABASE_URL": audit_database_url}, redis_url=f"redis://127.0.0.1:{free}/0")
+    assert_one_clear_line(result, "redis error: cannot reach Redis")
+
+
+def test_wrong_redis_password_exits_without_showing_it(audit_database_url):
+    wrong = test_redis_url().replace("redis://:", "redis://:not-the-redis-password-", 1)
+    result = run_gateway({"TOOLGATE_DATABASE_URL": audit_database_url}, redis_url=wrong)
+    assert_one_clear_line(result, "redis error: cannot reach Redis")
+    assert "not-the-redis-password-" not in result.stderr
+

@@ -28,7 +28,9 @@ from mcp.server.lowlevel.server import Server
 from mcp.shared.exceptions import MCPError
 from metrics import UNKNOWN_TOOL, GatewayMetrics, MetricsError, metrics_port_from_setting, start_metrics_server
 from policy import AgentPolicy, Policy
-from rate_limit import RateLimiter
+from rate_limit import RateLimiter, RateLimitError
+from rate_limit import check_connection as check_redis
+from rate_limit import connect as connect_redis
 from rules import RulesError, RulesStore, refresh_seconds_from_setting
 from starlette import routing
 from starlette.requests import Request
@@ -268,13 +270,11 @@ class Guard:
         self,
         gateway: Gateway,
         audit_log: AuditLog,
-        rate_limiter: RateLimiter | None = None,
+        rate_limiter: RateLimiter,
         metrics: GatewayMetrics | None = None,
     ):
         self.gateway = gateway
         self.audit_log = audit_log
-        if rate_limiter is None:
-            rate_limiter = RateLimiter()
         self.rate_limiter = rate_limiter
         if metrics is None:
             metrics = GatewayMetrics()
@@ -316,11 +316,21 @@ class Guard:
 
         # The rate limit comes first, so blocked calls use up tokens too.
         # Otherwise an agent could guess hidden tool names without limit.
-        if not self.rate_limiter.try_take(agent.name, agent.calls_per_minute):
-            wait = self.rate_limiter.seconds_until_next_token(agent.name)
+        try:
+            decision = await self.rate_limiter.take(agent.name, agent.calls_per_minute)
+        except RateLimitError as error:
+            # Refused, not let through: letting calls through would quietly
+            # turn the rate limit off for every agent while Redis is down.
+            # Agreed with Amos; see design.md.
+            logger.error("rate limit check failed for %s, refusing the call: %s", agent.name, error)
+            self.metrics.record_rate_limit_error()
+            self.metrics.record_call(agent.name, self.tool_label(tool_name), ERROR, elapsed(started), forwarded=False)
+            await self.audit(agent.name, tool_name, ERROR, "rate limit check unavailable", started, size)
+            return error_result("the gateway can't check rate limits right now; try again shortly")
+        if not decision.allowed:
             message = (
                 f"rate limit reached: agent {agent.name!r} may make {agent.calls_per_minute} calls per minute; "
-                f"slow down and try again in {wait:.1f} seconds"
+                f"slow down and try again in {decision.wait_seconds:.1f} seconds"
             )
             self.metrics.record_blocked("rate_limited")
             self.metrics.record_call(agent.name, self.tool_label(tool_name), BLOCKED, elapsed(started), forwarded=False)
@@ -438,6 +448,14 @@ def main() -> None:
         raise SystemExit(f"config error: {error}") from None
     if not database_url:
         raise SystemExit("database error: set TOOLGATE_DATABASE_URL (see README)")
+    # The shared rate limit counts, for example redis://:<password>@127.0.0.1:6379/0
+    redis_url = os.environ.get("TOOLGATE_REDIS_URL", "")
+    if not redis_url:
+        raise SystemExit("redis error: set TOOLGATE_REDIS_URL (see README)")
+    try:
+        check_redis(redis_url)
+    except RateLimitError as error:
+        raise SystemExit(f"redis error: {error}") from None
     try:
         check_connection(database_url)
     except AuditLogError as error:
@@ -459,7 +477,7 @@ def main() -> None:
     rules.start()
     audit_log = AuditLog(database_url)
     gateway = Gateway(config)
-    guard = Guard(gateway, audit_log)
+    guard = Guard(gateway, audit_log, RateLimiter(connect_redis(redis_url)))
     port = int(os.environ.get("PORT", "8000"))
     if metrics_port == port:
         raise SystemExit(f"metrics error: METRICS_PORT must differ from PORT ({port})")

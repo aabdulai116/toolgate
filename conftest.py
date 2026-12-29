@@ -1,7 +1,7 @@
 """Test setup shared by every test folder: settings from .env, and Postgres
 databases built from the same SQL files that the real database uses.
 
-The tests need Postgres running: docker compose up -d --wait postgres
+The tests need Postgres and Redis running: docker compose up -d --wait postgres redis
 """
 
 import os
@@ -10,6 +10,7 @@ from pathlib import Path
 
 import psycopg
 import pytest
+import redis
 from psycopg.conninfo import make_conninfo
 
 REPO_ROOT = Path(__file__).parent
@@ -60,7 +61,7 @@ def postgres_admin() -> str:
         with psycopg.connect(conninfo) as connection:
             found = connection.execute("SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)", (ROLES,)).fetchall()
     except psycopg.OperationalError as error:
-        pytest.fail(f"cannot reach Postgres for the tests: {error}\nStart it with: docker compose up -d --wait postgres")
+        pytest.fail(f"cannot reach Postgres for the tests: {error}\nStart it with: docker compose up -d --wait postgres redis")
     if len(found) != len(ROLES):
         pytest.fail(
             "Postgres is missing some toolgate roles, so its volume was made by an older db/init.sh. "
@@ -142,3 +143,33 @@ def admin_tables(toolgate_database) -> str:
     with psycopg.connect(admin_conninfo, autocommit=True) as admin:
         admin.execute("TRUNCATE admin.agent_tools, admin.agent_keys, admin.agents, admin.admin_log RESTART IDENTITY")
     return admin_conninfo
+
+
+# The tests use their own Redis database number, so emptying it before each
+# test can't touch the counts of a gateway running in Compose (database 0).
+TEST_REDIS_DATABASE = 15
+
+
+def test_redis_url() -> str:
+    password = required_env("REDIS_PASSWORD")
+    host = os.environ.get("REDIS_HOST", "127.0.0.1")
+    port = os.environ.get("REDIS_HOST_PORT", "6379")
+    return f"redis://:{password}@{host}:{port}/{TEST_REDIS_DATABASE}"
+
+
+# Not a test, despite its name.
+test_redis_url.__test__ = False
+
+
+@pytest.fixture
+def redis_url() -> str:
+    """An empty Redis database for each test. Fails with a clear message if Redis is down."""
+    url = test_redis_url()
+    client = redis.Redis.from_url(url, socket_connect_timeout=3, socket_timeout=3)
+    try:
+        client.flushdb()
+    except redis.RedisError as error:
+        pytest.fail(f"cannot reach Redis for the tests: {error}\nStart it with: docker compose up -d --wait postgres redis")
+    finally:
+        client.close()
+    return url
