@@ -1,7 +1,7 @@
 {{- /*
-The ToolGate gateway, the one part agents talk to. Two copies by default:
-if one pod dies, the other keeps serving while Kubernetes replaces it. The
-copies share their rate limit counts through Redis.
+The ToolGate gateway, the one part agents talk to. The autoscaler in
+gateway-autoscaler.yaml sets how many copies run; the copies share their rate
+limit counts through Redis.
 */ -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -12,7 +12,11 @@ metadata:
     app: gateway
     {{- include "toolgate.labels" . | nindent 4 }}
 spec:
+  {{- if not .Values.gateway.autoscaling.enabled }}
   replicas: {{ .Values.gateway.replicas }}
+  {{- end }}
+  {{- /* With the autoscaler on, the number is left out: otherwise every
+  "helm upgrade" would set it back and undo the autoscaler's choice. */}}
   selector:
     matchLabels:
       app: gateway

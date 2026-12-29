@@ -100,9 +100,17 @@ toolServerResources:
 
 gateway:
   image: toolgate/gateway:dev
-  # Two copies, so calls keep working while one is replaced. They share
-  # their rate limit counts through Redis.
+  # How many copies, when the autoscaler is off. They share their rate
+  # limit counts through Redis.
   replicas: 2
+  # The autoscaler (Step 11): between minReplicas and maxReplicas copies,
+  # adding copies when their average CPU use passes cpuUtilization percent
+  # of what each one requests.
+  autoscaling:
+    enabled: true
+    minReplicas: 1
+    maxReplicas: 5
+    cpuUtilization: 70
   # One Python process uses at most about one CPU, so a higher limit would
   # never be reached.
   resources:
