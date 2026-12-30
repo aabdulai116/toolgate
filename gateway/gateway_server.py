@@ -19,6 +19,7 @@ import anyio
 import mcp_types as types
 import uvicorn
 from audit_log import ALLOWED, BLOCKED, ERROR, AuditEntry, AuditLog, AuditLogError, check_connection
+from audit_queue import AuditQueue
 from auth import AgentKeyMiddleware, agent_from_scope, input_size
 from gateway_config import ConfigError, GatewayConfig, UpstreamServer, load_config
 from http_settings import listen_host, transport_security
@@ -283,7 +284,7 @@ class Guard:
     def __init__(
         self,
         gateway: Gateway,
-        audit_log: AuditLog,
+        audit_log: AuditLog | AuditQueue,
         rate_limiter: RateLimiter,
         metrics: GatewayMetrics | None = None,
     ):
@@ -489,9 +490,13 @@ def main() -> None:
     if len(policy.agents) == 0:
         logger.warning("no agents yet: add them through admin-api (see README)")
     rules.start()
-    audit_log = AuditLog(database_url)
+    metrics = GatewayMetrics()
+    # One Redis client for the rate limits and the audit stream: both are one
+    # quick command per call, with the same short timeout.
+    redis_client = connect_redis(redis_url)
+    audit_queue = AuditQueue(redis_client, AuditLog(database_url), metrics)
     gateway = Gateway(config)
-    guard = Guard(gateway, audit_log, RateLimiter(connect_redis(redis_url)))
+    guard = Guard(gateway, audit_queue, RateLimiter(redis_client), metrics)
     port = int(os.environ.get("PORT", "8000"))
     if metrics_port == port:
         raise SystemExit(f"metrics error: METRICS_PORT must differ from PORT ({port})")

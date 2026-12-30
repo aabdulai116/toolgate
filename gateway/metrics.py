@@ -28,6 +28,7 @@ UNKNOWN_TOOL = "unknown"
 # that no panel or alert reads.
 BLOCKED_REASONS = ("not_permitted", "rate_limited", "bad_key")
 UPSTREAM_ERROR_KINDS = ("unavailable", "timeout", "rejected", "tool_error")
+AUDIT_WRITE_PATHS = ("queue", "database", "lost")
 
 # Prometheus's default buckets, written out because the p99 alert compares
 # against 0.5 s and needs a bucket edge exactly there. They stop at 10 s, the
@@ -82,6 +83,18 @@ class GatewayMetrics:
             registry=self.registry,
         )
 
+        self.audit_writes = Counter(
+            "toolgate_audit_writes",
+            "Audit entries by where they went: queue (the Redis stream), database (straight to Postgres "
+            "because Redis failed) or lost (both failed).",
+            ["path"],
+            registry=self.registry,
+        )
+        # Start every path at 0, so a query or alert on "database" or "lost"
+        # sees 0 instead of nothing before the first one happens.
+        for path in AUDIT_WRITE_PATHS:
+            self.audit_writes.labels(path=path)
+
     def record_call(self, agent: str, tool: str, outcome: str, seconds: float, forwarded: bool) -> None:
         self.tool_calls.labels(agent=agent, tool=tool, outcome=outcome).inc()
         # Blocked calls answer in microseconds; timing them would pull p50 and
@@ -93,6 +106,11 @@ class GatewayMetrics:
         if reason not in BLOCKED_REASONS:
             raise ValueError(f"unexpected blocked reason {reason!r}")
         self.blocked_calls.labels(reason=reason).inc()
+
+    def record_audit_write(self, path: str) -> None:
+        if path not in AUDIT_WRITE_PATHS:
+            raise ValueError(f"unexpected audit write path {path!r}")
+        self.audit_writes.labels(path=path).inc()
 
     def record_rate_limit_error(self) -> None:
         self.rate_limit_errors.inc()

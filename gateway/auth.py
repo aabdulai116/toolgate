@@ -12,6 +12,7 @@ from collections.abc import Callable
 from typing import Any
 
 from audit_log import BLOCKED, AuditEntry, AuditLog
+from audit_queue import AuditQueue
 from metrics import GatewayMetrics
 from policy import AgentPolicy, Policy
 
@@ -101,7 +102,7 @@ def describe_request(scope: dict, body: bytes) -> tuple[str, str | None, int | N
 
 
 class AgentKeyMiddleware:
-    def __init__(self, app, rules: Callable[[], Policy], audit_log: AuditLog, metrics: GatewayMetrics):
+    def __init__(self, app, rules: Callable[[], Policy], audit_log: AuditLog | AuditQueue, metrics: GatewayMetrics):
         self.app = app
         self.metrics = metrics
         # A function, not a Policy, because the rules are replaced every few
