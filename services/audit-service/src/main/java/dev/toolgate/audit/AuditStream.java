@@ -257,6 +257,15 @@ public class AuditStream implements SmartLifecycle {
 		List<AuditEvent> events = new ArrayList<>();
 		List<RecordId> done = new ArrayList<>();
 		for (MapRecord<String, Object, Object> record : batch) {
+			if (record.getValue() == null || record.getValue().isEmpty()) {
+				// A pending entry that was deleted from the stream by hand
+				// (XDEL, XTRIM) comes back with no fields. There is nothing to
+				// save, and it isn't a broken gateway event, so it doesn't belong
+				// in the dead stream either: acknowledge it and move on.
+				logger.warn("audit event {} was deleted from the stream before it was saved", record.getId().getValue());
+				done.add(record.getId());
+				continue;
+			}
 			Map<String, String> fields = new HashMap<>();
 			for (Map.Entry<Object, Object> entry : record.getValue().entrySet()) {
 				fields.put(String.valueOf(entry.getKey()), String.valueOf(entry.getValue()));

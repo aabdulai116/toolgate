@@ -234,6 +234,34 @@ class AuditStreamTest {
 	}
 
 	@Test
+	void aPendingEventDeletedByHandDoesNotBlockTheRest() throws InterruptedException {
+		// Someone deleted pending events with XDEL. Redis still lists them as
+		// pending, with no fields. They must not stop later events being saved.
+		stream.runOnce();
+		String ownId = UUID.randomUUID().toString();
+		add(gatewayEvent(ownId, "reader", "notes_search", "allowed"));
+		List<MapRecord<String, Object, Object>> own = redis.opsForStream().read(
+				Consumer.from(AuditStream.GROUP, "test-copy"), StreamReadOptions.empty().count(100),
+				StreamOffset.create(AuditStream.STREAM, ReadOffset.lastConsumed()));
+		add(gatewayEvent(UUID.randomUUID().toString(), "reader", "notes_read", "allowed"));
+		List<MapRecord<String, Object, Object>> theirs = readAsACopyThatDies();
+		redis.opsForStream().delete(AuditStream.STREAM, own.get(0).getId(), theirs.get(0).getId());
+		String laterId = UUID.randomUUID().toString();
+		add(gatewayEvent(laterId, "reader", "notes_search", "allowed"));
+
+		Thread.sleep(1200);
+		for (int round = 0; round < 4; round++) {
+			stream.runOnce();
+		}
+
+		assertThat(jdbc.queryForList("SELECT call_id::text FROM audit.audit_log", String.class))
+				.containsExactly(laterId);
+		assertThat(pending()).isZero();
+		assertThat(streamLength(AuditStream.STREAM)).isZero();
+		assertThat(streamLength(AuditStream.DEAD_STREAM)).isZero();
+	}
+
+	@Test
 	void whenPostgresFailsNothingIsAcknowledgedAndTheNextRoundSavesIt() {
 		add(gatewayEvent(UUID.randomUUID().toString(), "reader", "notes_search", "allowed"));
 		jdbc.execute("ALTER TABLE audit.audit_log RENAME TO audit_log_away");
