@@ -1,4 +1,8 @@
-# Load test results (Step 11)
+# Load test results
+
+Step 11 measured how much ToolGate handles; Step 12 measured what the audit queue changed and tested a crash of audit-service. Step 12 is at the end.
+
+# Step 11
 
 Measured on 2026-12-29 on a laptop: a kind cluster with one node, inside a Colima VM with 4 CPUs and 6 GB of memory, on a Mac. The load test itself (Locust) runs on the same 4 CPUs as everything it tests, along with Prometheus and Grafana. These numbers describe that laptop, not what ToolGate would do on real servers, and they move with whatever else the Mac is doing at the time.
 
@@ -146,3 +150,103 @@ k8s/added-latency.sh 500
 ```
 
 Arguments: number of agents, minutes, agents started per second. Every run's full Locust report is saved in `.tools/loadtest/` (not committed).
+
+# Step 12: the audit queue
+
+Measured on 2026-12-30 on the same laptop and cluster as Step 11. The laptop was slower than on 2026-12-29: the Step 11 gateway itself measured a p99 of 880 to 1,200 ms at 150 agents, against 330 to 990 ms the day before. So only numbers from the same day are compared below, and the PRD's 500 ms line is missed by both versions on this day.
+
+## Summary
+
+| Question | Answer |
+|---|---|
+| p99 at 150 agents, before and after (PRD: write it down, whatever it is) | **Before: 1,100 ms. After: 830 ms.** Middle of three runs each, as the agents saw it. |
+| Failed calls at 150 agents | Before: 5, 0 and 1. After, as first built: 0, 14 and 51. After the fix below: **0, 0 and 3**, in about 23,500 calls a run. |
+| audit-service pod deleted during a load test | **Pass.** 8,004 calls answered, 8,004 audit rows, no doubles, nothing left in the stream. |
+| audit-service's process killed during a load test | **Pass.** 8,117 calls answered, 8,117 audit rows, no doubles, nothing left in the stream. |
+| Find one blocked call through the audit API | **Pass.** See below. |
+| Time the gateway adds to a call, idle (PRD target: under 20 ms at p99) | Before: 15.7, 24.2 and 23.7 ms. After: 20.5, 21.6 and 30.5 ms. Not a clear difference; see below. |
+
+## Before and after
+
+`toolgate/gateway:before` is the gateway from `main` before Step 12 (commit ecb2f9a), which writes each audit row to Postgres before it answers. `toolgate/gateway:dev` is the Step 12 gateway, which adds an event to the Redis stream instead. Everything else in the cluster was the Step 12 version for both. The two took turns on the same cluster, three times each, so that the laptop slowly getting faster or slower would affect both sides alike. The first baseline, run while Maven and the Python tests were running on the same laptop, was thrown away.
+
+Each round: switch the gateway image with `helm upgrade`, wait a minute, `k8s/loadtest.sh 150 3 10`, wait 30 seconds, `k8s/added-latency.sh`, wait 30 seconds.
+
+| 150 agents, 3 minutes | Calls a second | Failed | p50 | p99, agents | p99, gateway |
+|---|---|---|---|---|---|
+| Before, round 1 | 141.5 | 5 | 19 ms | 880 ms | 606 ms |
+| Before, round 2 | 140.8 | 0 | 22 ms | 1,100 ms | 829 ms |
+| Before, round 3 | 142.8 | 1 | 19 ms | 1,200 ms | 614 ms |
+| After, round 1 | 141.8 | 0 | 27 ms | 550 ms | 488 ms |
+| After, round 2 | 140.4 | 14 | 18 ms | 1,000 ms | 600 ms |
+| After, round 3 | 137.3 | 51 | 19 ms | 820 ms | 563 ms |
+| After, Redis at 250m, run 1 | 141.1 | 0 | 25 ms | 830 ms | 713 ms |
+| After, Redis at 250m, run 2 | 141.7 | 0 | 19 ms | 920 ms | 687 ms |
+| After, Redis at 250m, run 3 | 141.3 | 3 | 22 ms | 750 ms | 611 ms |
+
+"p99, gateway" is measured before the audit write in both versions (`gateway/gateway_server.py` records the duration, then writes the audit entry), so it doesn't show the change. "p99, agents" does: it includes waiting for Postgres before, and for Redis after.
+
+**What it shows.** As the agents saw it, p99 was lower after the change in every run (550 to 1,000 ms, against 880 to 1,200 ms). Three runs a side on a busy laptop is not much, so this says "lower", not by how much.
+
+**The failures, and the fix.** As first built, the Step 12 gateway failed more calls under load, more each round: 0, 14, 51. All but one were "the gateway can't check rate limits right now", a Redis timeout. Redis itself used about 20m of CPU (2% of a core, from `kubectl top` every 15 seconds), and the gateway used the same CPU per call in both versions, but Redis's slow log showed single commands taking 10 to 13 ms. Redis asked Kubernetes for only 50m of CPU, and when the node is busy, CPU is shared in proportion to what each pod asked for, so Redis waited for its turn. Since Step 12 every tool call waits on Redis twice (the rate limit, then the audit event) instead of once, so the gateway felt it more. With Redis's request raised to 250m (commit 41d0364), three runs failed 0, 0 and 3 calls, about as many as the old gateway. The 3 left are the cause Step 11 found: with all 4 CPUs busy, a gateway copy falls more than a second behind. The old gateway was not rerun with Redis at 250m.
+
+**Time added on an idle cluster.** The p99 of the time added by the gateway moved between 15.7 and 30.5 ms over the six rounds, and climbed during the session on both sides (p50 stayed between 8.4 and 9.3 ms). The middle of three was 23.7 ms before and 21.6 ms after. That's no clear difference between the versions, and it is over the PRD's 20 ms on this day for both, against 14.8 ms in Step 11 on a quieter laptop.
+
+## Stopping audit-service during a load test
+
+`k8s/audit-kill-test.sh` checks the stream is empty, counts the audit rows of the load test's agents, starts a 50-agent load test for 3 minutes, stops audit-service after one minute, waits until the stream is empty again, and then compares the rows added with the tool calls the load test got an answer to. Every answered call, even a refused one, should have exactly one row.
+
+`delete` deletes the pod with no grace period, as a lost node would:
+
+```
+calls: 8475, failed: 0
+tool calls answered: 8004
+audit rows added:    8004
+doubles (same call_id twice): 0
+left in the stream:  0
+left pending:        0
+events claimed by pod/audit-service-69759d655-gqhlf since it started: 0.0 (container restarts: 0)
+PASS  one audit row for every call, nothing left behind
+```
+
+`kill` sends SIGKILL to the Java process, so Kubernetes restarts the container in the same pod, under the same consumer name:
+
+```
+calls: 8610, failed: 0
+tool calls answered: 8117
+audit rows added:    8117
+doubles (same call_id twice): 0
+left in the stream:  0
+left pending:        0
+events claimed by pod/audit-service-69759d655-gqhlf since it started: 0.0 (container restarts: 1)
+PASS  one audit row for every call, nothing left behind
+```
+
+Events waited in Redis while audit-service was gone (the backlog went up to 11) and were saved when it came back. In both runs nothing was pending at the moment it stopped: its batches take milliseconds, so stopping it in the middle of one is luck. The two crash cases that matter there are tested in `AuditStreamTest`: a copy that read events and died before saving them (another copy claims them after 30 seconds), and one that saved them and died before acknowledging them (they are saved again and still make one row).
+
+## Finding a blocked call
+
+Through the audit API on the cluster, as the done check asks:
+
+```bash
+kubectl -n toolgate port-forward svc/audit-service 18091:8091 &
+curl "http://127.0.0.1:18091/audit?outcome=blocked&agent=reader&limit=1" -H "Authorization: Bearer $AUDIT_TOKEN"
+```
+
+```json
+{"items":[{"id":2,"call_id":"75e8fd67-7aef-4f64-a5ae-c02f38fa621a","time":"2026-12-30T14:44:19.767426Z","agent":"reader","method":"tools/call","tool":"sql_query","outcome":"blocked","reason":"not permitted","duration_ms":0.36,"input_bytes":47,"saved_at":"2026-12-30T14:44:20.000862Z"}],"next_cursor":null}
+```
+
+The reader agent tried `sql_query`, which it isn't allowed, and the row was saved about 0.23 seconds after the call.
+
+## Exact commands
+
+```bash
+k8s/loadtest.sh 150 3 10
+k8s/added-latency.sh 500
+k8s/audit-kill-test.sh delete 50 3
+k8s/audit-kill-test.sh kill 50 3
+```
+
+For "before", the Step 11 gateway was built from `main` in a separate worktree, loaded into kind, and switched to with `helm upgrade toolgate charts/toolgate -n toolgate --reuse-values --set gateway.image=toolgate/gateway:before`. A database made before Step 12 still has the old `public.audit_log` table, which the old gateway writes to.
+
