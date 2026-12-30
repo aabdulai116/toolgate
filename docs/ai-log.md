@@ -241,3 +241,24 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
 - The bug hunt found three bugs, each shown by a failing test first: the failing-calls alert stayed quiet when Redis was down (a promtool case), a Redis password with `/`, `#` or `?` crashed the gateway and printed part of the password (a startup test), and the chart accepted autoscaler settings Kubernetes would reject (three chart checks).
 - Fresh clone, following the README, in its own Compose project: 279 Python tests at 80.16% coverage, all seven services healthy, the demo worked as reader and analyst, both agents' rate limit counts were in Redis, and all chart checks passed. From a clone, `make up` finished in 32 seconds, a 50-agent load test and an upgrade under load had 0 failed calls, and the gateway added 13.9 ms at p99.
 - 278 Python tests in the repo (80.26% coverage, down from 81.61%: the latency script's network part has no test), 22 tickets-server and 44 admin-api tests. shellcheck finds nothing in the new scripts.
+
+## Step 12: the audit queue
+
+**What I asked:** Take the audit write off the call path. The gateway puts one event per call on a Redis stream, and a new Java service, audit-service, saves the events to Postgres in batches, acknowledges them only after they are saved, takes back what a crashed copy left, and lets a reviewer search the log. Done check: the Step 11 load test before and after, deleting the audit-service pod under load with no gaps and no doubles, and finding a blocked call through the API. I agreed to four changes it proposed to the PRD: the gateway writes to Postgres itself if Redis can't take an event; audit-service owns the table with its own role and Flyway; a plain read loop instead of Spring's listener container (it checked the jar: the listener takes one record at a time); Redis flushes its append-only file once a second. When it asked, I chose to delete events after saving them, so the stream holds only the backlog.
+
+**What it got wrong, or what we caught:**
+- Its first baseline load test ran while Maven and the Python tests were running on the same laptop. The numbers were too slow for the wrong reason; it threw them away and ran the two versions taking turns instead.
+- It ran `ruff format`, which this project doesn't use, and it changed 9 files it hadn't touched. It put them back exactly with git.
+- A real bug found by its own tests: if the stream or the group disappeared, audit-service would have failed on every round forever, because it remembered having made the group. It now makes it again after `NOGROUP`.
+- A second real bug, found while attacking the code: a pending event deleted from the stream by hand was sent to the dead stream as if the gateway had sent a broken event. A test showed it failing first, then passing with the fix.
+- Several of its own test mistakes: a setup step deleted the consumer group the next test needed, and a helper used up the event it was meant to leave pending.
+- While splitting changes into commits, it staged the wrong parts of `values.yaml` once and had to redo the commit.
+- Its crash test script read audit-service's numbers from port 9090; the cluster uses 9000. It found that by running it.
+- **The new gateway failed more calls under load.** At first it wrote it off as noise. When the failures kept rising (0, 14, 51 against the old gateway's 5, 0, 1) it measured instead of guessing, and ruled out Redis CPU use, the gateway's CPU per call, and Redis's disk writes. Redis's slow log and its tiny CPU request (50m) pointed to Redis waiting its turn for CPU; at 250m the failures went to 0, 0 and 3. The old gateway was not rerun at 250m.
+- On this day the laptop was slower than in Step 11, so both versions missed the 500 ms p99 line and the 20 ms added-time target. It wrote that down instead of comparing with the Step 11 numbers.
+
+**How we checked:**
+- Done check, all in `docs/results.md`: p99 at 150 agents went from 1,100 ms to 830 ms as the agents saw it (middle of three runs each, taking turns on the same cluster). Deleting the audit-service pod under load: 8,004 calls answered, 8,004 rows, no doubles, nothing left in the stream. Killing its process: 8,117 and 8,117. A blocked `sql_query` call by the reader agent was found through `GET /audit`. **Step 12 passed**, apart from the green CI run on the pull request, which is still to come.
+- In both crash runs nothing happened to be pending at the moment audit-service stopped, so the claim path was covered by the Java tests, not by the cluster run.
+- In Compose: a call with a wrong key went through Redis and audit-service into Postgres in about 0.14 seconds and was found through the API.
+
