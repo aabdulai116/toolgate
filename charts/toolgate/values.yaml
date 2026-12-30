@@ -159,8 +159,12 @@ redis:
   # the backlog alert fires long before. It leaves room under the limit
   # for the copy Redis makes when it rewrites its append-only file.
   maxMemory: 160mb
+  # Redis uses little CPU on average, but every tool call waits on it twice
+  # (the rate limit, then the audit event). When the node is busy, CPU is
+  # shared by request, and at 50m Redis waited its turn long enough for
+  # gateway calls to time out (Step 12 load test, docs/results.md).
   resources:
-    requests: {cpu: 50m, memory: 64Mi}
+    requests: {cpu: 250m, memory: 64Mi}
     limits: {cpu: 500m, memory: 256Mi}
 
 # The Gateway API front door. Needs a Gateway API implementation in the
