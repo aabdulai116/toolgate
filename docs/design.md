@@ -261,6 +261,12 @@ A plain rolling upgrade of the gateway under 50 agents failed 24 calls. Two thin
 
 `k8s/upgrade-under-load.sh` runs the load test, rebuilds the gateway image after a minute and runs `up.sh` (`helm upgrade`), then checks every old copy was replaced.
 
+### New copies get calls too
+
+Found while rehearsing the demo, after Step 12. Kubernetes spreads *connections* over the gateway copies, not calls, and an agent sends all its calls over one connection that it keeps open. In a load test that started at 1 copy, all 100 agents connected to that copy within 10 seconds; the autoscaler added 4 more, and they got no calls at all, while the first did all the work. Step 11's numbers weren't affected, because each of those runs started with the copies already there.
+
+So the gateway closes connections once they are 30 seconds old (`gateway/connection_age.py`): the next answer on such a connection says `Connection: close`, the agent opens a new one, and Kubernetes may send it to any copy. It is the same mechanism uvicorn's lame duck mode uses on shutdown, applied all the time. The connection is known by the client's address and port; entries for connections that went away are dropped after a minute unused. The cost is one new connection per agent every 30 seconds. MCP here keeps no session in the gateway, so an agent can move between copies at any call.
+
 ## The audit queue (Step 12)
 
 Until Step 11 the gateway wrote each audit row to Postgres before it answered the agent. Since Step 12 the gateway is the producer and audit-service the consumer of a Redis stream named `audit`:
@@ -354,3 +360,4 @@ Before-and-after numbers and the crash test are in `docs/results.md`.
 - **Step 12:** Redis's append-only file is flushed once a second (`everysec`), accepting up to about a second of lost events on a Redis crash. Agreed with Amos.
 - **Step 12:** the search API has its own token, separate from admin-api's.
 - **Step 12:** Redis asks for 250m of CPU instead of 50m, found by the before-and-after load test.
+- **After Step 12:** the gateway closes agent connections after 30 seconds, so copies the autoscaler adds get calls. Agreed with Amos.

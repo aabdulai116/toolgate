@@ -123,8 +123,9 @@ async def setup(sql_server_on_test_shop, audit_database_url, redis_url):
     guard = Guard(gateway, audit_log, rate_limiter)
     app = build_app(guard, lambda: policy)
     # The MCP app starts its session manager in its lifespan, which the test
-    # transport doesn't run on its own.
-    starlette_app = app.app
+    # transport doesn't run on its own. It sits inside the connection age
+    # and agent key middlewares.
+    starlette_app = app.app.app
     async with starlette_app.router.lifespan_context(starlette_app):
         yield Setup(app, audit_log, clock, upstream_calls, gateway, policy, guard.metrics, rate_limiter)
     await audit_log.close()
@@ -380,7 +381,8 @@ class BrokenAuditLog:
 async def test_refused_request_still_gets_401_when_the_audit_log_fails(setup):
     from auth import AgentKeyMiddleware
 
-    middleware = AgentKeyMiddleware(setup.app.app, setup.app.rules, BrokenAuditLog(), setup.metrics)
+    key_middleware = setup.app.app
+    middleware = AgentKeyMiddleware(key_middleware.app, key_middleware.rules, BrokenAuditLog(), setup.metrics)
     transport = httpx2.ASGITransport(app=middleware)
     async with httpx2.AsyncClient(transport=transport, base_url=BASE_URL) as http:
         response = await http.post(MCP_URL, json=tools_call_body("notes_search", {"query": "x"}))

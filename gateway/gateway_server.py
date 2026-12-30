@@ -21,6 +21,7 @@ import uvicorn
 from audit_log import ALLOWED, BLOCKED, ERROR, AuditEntry, AuditLog, AuditLogError, check_connection
 from audit_queue import AuditQueue
 from auth import AgentKeyMiddleware, agent_from_scope, input_size
+from connection_age import ConnectionAgeMiddleware
 from gateway_config import ConfigError, GatewayConfig, UpstreamServer, load_config
 from http_settings import listen_host, transport_security
 from mcp import Client
@@ -448,7 +449,9 @@ def build_app(guard: Guard, rules: Callable[[], Policy]):
         transport_security=transport_security(),
         custom_starlette_routes=[routing.Route("/healthz", healthz, methods=["GET"])],
     )
-    return AgentKeyMiddleware(app, rules, guard.audit_log, guard.metrics)
+    app = AgentKeyMiddleware(app, rules, guard.audit_log, guard.metrics)
+    # Outermost, so every answer can carry the close, refusals included.
+    return ConnectionAgeMiddleware(app)
 
 
 def main() -> None:
