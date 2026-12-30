@@ -39,6 +39,7 @@ spec:
             {{- include "toolgate.secretEnv" (list . "GATEWAY_DB_PASSWORD") | nindent 12 }}
             {{- include "toolgate.secretEnv" (list . "SQL_READER_DB_PASSWORD") | nindent 12 }}
             {{- include "toolgate.secretEnv" (list . "ADMIN_DB_PASSWORD") | nindent 12 }}
+            {{- include "toolgate.secretEnv" (list . "AUDIT_DB_PASSWORD") | nindent 12 }}
           ports:
             - name: postgres
               containerPort: 5432

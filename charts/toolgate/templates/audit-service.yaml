@@ -1,0 +1,82 @@
+{{- /*
+audit-service, the Java service that saves the audit events from the Redis
+stream to Postgres, and answers searches of the audit log (GET /audit).
+Reached from your computer with kubectl port-forward (see the README); it
+gets no route from outside the cluster, because the log can hold private details.
+*/ -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: audit-service
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: audit-service
+    {{- include "toolgate.labels" . | nindent 4 }}
+spec:
+  # One copy reads the stream. A second would share the work through the
+  # consumer group, but one is plenty for this load (see results.md).
+  replicas: 1
+  selector:
+    matchLabels:
+      app: audit-service
+  template:
+    metadata:
+      labels:
+        app: audit-service
+        {{- include "toolgate.labels" . | nindent 8 }}
+      annotations:
+        {{- include "toolgate.imageIdAnnotation" (list . .Values.auditService.image) | nindent 8 }}
+    spec:
+      {{- include "toolgate.podSecurity" . | nindent 6 }}
+      containers:
+        - name: audit-service
+          image: {{ .Values.auditService.image }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          resources:
+            {{- toYaml .Values.auditService.resources | nindent 12 }}
+          env:
+            {{- include "toolgate.javaMemory" . | nindent 12 }}
+            - name: AUDIT_DATABASE_URL
+              value: jdbc:postgresql://postgres:5432/toolgate
+            {{- include "toolgate.secretEnv" (list . "AUDIT_DB_PASSWORD") | nindent 12 }}
+            {{- include "toolgate.secretEnv" (list . "AUDIT_TOKEN") | nindent 12 }}
+            - name: REDIS_HOST
+              value: redis
+            {{- include "toolgate.secretEnv" (list . "REDIS_PASSWORD") | nindent 12 }}
+            - name: MANAGEMENT_PORT
+              value: {{ .Values.metricsPort | int | quote }}
+          ports:
+            - name: http
+              containerPort: 8091
+            - name: metrics
+              containerPort: {{ .Values.metricsPort | int }}
+          {{- include "toolgate.containerSecurity" . | nindent 10 }}
+          volumeMounts:
+            # Tomcat, the web server inside Spring Boot, needs a folder to write to.
+            - name: tmp
+              mountPath: /tmp
+          {{- include "toolgate.springProbes" . | nindent 10 }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: audit-service
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: audit-service
+    {{- include "toolgate.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: audit-service
+  ports:
+    - name: http
+      port: 8091
+      targetPort: http
+    - name: metrics
+      port: {{ .Values.metricsPort | int }}
+      targetPort: metrics

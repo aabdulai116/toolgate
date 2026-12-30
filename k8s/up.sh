@@ -29,13 +29,13 @@ NETWORK=toolgate-kind
 export KIND_EXPERIMENTAL_DOCKER_NETWORK=$NETWORK
 NAMESPACE=toolgate
 RELEASE=toolgate
-IMAGES="toolgate/gateway:dev toolgate/notes-server:dev toolgate/sql-server:dev toolgate/tickets-server:dev toolgate/admin-api:dev"
+IMAGES="toolgate/gateway:dev toolgate/notes-server:dev toolgate/sql-server:dev toolgate/tickets-server:dev toolgate/admin-api:dev toolgate/audit-service:dev"
 CPK_NAME=toolgate-cloud-provider-kind
 CPK_IMAGE=registry.k8s.io/cloud-provider-kind/cloud-controller-manager:v0.12.0@sha256:1b97632e5dfec8f83c7e970cf18cedb9e6b707e272011d712cabf6ab59d323c9
 FRONT_DOOR_NAME=toolgate-front-door
 FRONT_DOOR_IMAGE=alpine/socat:1.8.1.3@sha256:c20bdf9720e300a0bf4995b28f795e45ff76ad1ad154a659e8e5f4e8e91e9ef6
 FRONT_DOOR_PORT=${FRONT_DOOR_PORT:-8080}
-SECRET_KEYS="POSTGRES_PASSWORD GATEWAY_DB_PASSWORD SQL_READER_DB_PASSWORD ADMIN_DB_PASSWORD ADMIN_TOKEN REDIS_PASSWORD"
+SECRET_KEYS="POSTGRES_PASSWORD GATEWAY_DB_PASSWORD SQL_READER_DB_PASSWORD ADMIN_DB_PASSWORD AUDIT_DB_PASSWORD ADMIN_TOKEN AUDIT_TOKEN REDIS_PASSWORD"
 # Prometheus, Grafana and Alertmanager (Step 10), from the kube-prometheus-stack
 # chart. The SHA-256 is of the chart file, and the same file is attached to
 # the chart's GitHub release; the download is refused if it differs. (Helm 4
@@ -252,8 +252,9 @@ for image in $IMAGES; do
   echo "  \"$image\": \"$(docker image inspect "$image" --format '{{.Id}}')\"" >> "$IMAGE_IDS_FILE"
 done
 helm upgrade --install "$RELEASE" charts/toolgate --namespace "$NAMESPACE" --values "$IMAGE_IDS_FILE"
-echo "waiting for everything to be ready (the gateway restarts until admin-api has made the rules tables; that is expected)"
+echo "waiting for everything to be ready (the gateway restarts until admin-api and audit-service have made their tables; that is expected)"
 kubectl --namespace "$NAMESPACE" rollout status statefulset/postgres --timeout=180s
+kubectl --namespace "$NAMESPACE" rollout status statefulset/redis --timeout=180s
 # Every Deployment the chart made, tool servers included, whatever their names.
 for deployment in $(kubectl --namespace "$NAMESPACE" get deployments --selector "app.kubernetes.io/instance=$RELEASE" --output name); do
   kubectl --namespace "$NAMESPACE" rollout status "$deployment" --timeout=300s

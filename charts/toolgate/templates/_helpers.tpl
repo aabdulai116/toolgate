@@ -120,7 +120,7 @@ toolServers list has a mistake, instead of letting the gateway fail later.
 {{- fail "toolServers must list at least one tool server" -}}
 {{- end -}}
 {{- $seen := dict -}}
-{{- $reserved := list "gateway" "admin-api" "postgres" "redis" -}}
+{{- $reserved := list "gateway" "admin-api" "audit-service" "postgres" "redis" -}}
 {{- range $index, $server := .Values.toolServers -}}
 {{- if not (kindIs "map" $server) -}}
 {{- fail (printf "toolServers[%d] must be a mapping with name, image, port and runtime" $index) -}}

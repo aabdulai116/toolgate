@@ -1,10 +1,18 @@
 {{- /*
 Redis, from the official image. It holds the gateway copies' shared rate
-limit counts. Nothing in it needs to survive a restart (an agent's bucket just
-starts full again), so it keeps nothing on disk and a Deployment is enough.
+limit counts and, since Step 12, the audit stream: events audit-service hasn't
+saved to Postgres yet. Those must survive a restart, so Redis writes every
+change to its append-only file, flushed to disk once a second, on a disk of
+its own. That makes it a StatefulSet, like Postgres: a replaced pod gets the
+same disk back. A crash can lose up to about one second of events; see
+design.md.
 */ -}}
+{{- /* It goes into a shell command line, so only a plain size is let through. */ -}}
+{{- if not (regexMatch "^[1-9][0-9]*(mb|gb)$" (toString .Values.redis.maxMemory)) }}
+{{- fail "redis.maxMemory must be a size like 160mb or 1gb" }}
+{{- end }}
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: redis
   namespace: {{ .Release.Namespace }}
@@ -12,6 +20,7 @@ metadata:
     app: redis
     {{- include "toolgate.labels" . | nindent 4 }}
 spec:
+  serviceName: redis
   replicas: 1
   selector:
     matchLabels:
@@ -38,7 +47,7 @@ spec:
           command:
             - sh
             - -c
-            - printf 'requirepass %s\n' "$REDIS_PASSWORD" | redis-server - --save "" --appendonly no
+            - printf 'requirepass %s\n' "$REDIS_PASSWORD" | redis-server - --save "" --appendonly yes --appendfsync everysec --dir /data --maxmemory {{ .Values.redis.maxMemory }} --maxmemory-policy noeviction
           ports:
             - name: redis
               containerPort: 6379
@@ -51,6 +60,19 @@ spec:
             exec:
               command: ["sh", "-c", "redis-cli ping | grep -q PONG"]
             periodSeconds: 10
+            # Loading a long append-only file after a restart takes a moment.
+            initialDelaySeconds: 10
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: {{ .Values.redis.storage }}
 ---
 apiVersion: v1
 kind: Service
