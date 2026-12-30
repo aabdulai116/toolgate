@@ -4,9 +4,43 @@
 
 ToolGate is a gateway that sits between AI agents and the tool servers they use over MCP (Model Context Protocol). Agents connect to one address instead of to every tool server. The gateway checks each agent's key, shows it only the tools it may use, limits how fast it can call them, and records every call in an audit log.
 
-**Status: Step 12 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. The gateway puts an audit event for every call on a Redis queue, and an audit service in Java saves them to Postgres in batches and lets a reviewer search them. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. GitHub Actions tests every change and publishes the images. It also runs on a local Kubernetes cluster (kind), installed by a Helm chart with one command, where an autoscaler runs 1 to 5 gateway copies that share their rate limit counts in Redis, and CI tests it there too. On the cluster, Prometheus collects the gateway's and the Java services' numbers, a Grafana dashboard shows them, and three alerts with a runbook cover slow calls, failing calls and a growing audit backlog. A load test measured how much it handles on a laptop; see [docs/results.md](docs/results.md). The full plan is in [docs/PRD.md](docs/PRD.md).
+**Status: all 12 steps of the plan are built.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. The gateway puts an audit event for every call on a Redis queue, and an audit service in Java saves them to Postgres in batches and lets a reviewer search them. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. GitHub Actions tests every change and publishes the images. It also runs on a local Kubernetes cluster (kind), installed by a Helm chart with one command, where an autoscaler runs 1 to 5 gateway copies that share their rate limit counts in Redis, and CI tests it there too. On the cluster, Prometheus collects the gateway's and the Java services' numbers, a Grafana dashboard shows them, and three alerts with a runbook cover slow calls, failing calls and a growing audit backlog. A load test measured how much it handles on a laptop; see [docs/results.md](docs/results.md). The full plan is in [docs/PRD.md](docs/PRD.md).
 
-<!-- A 2 minute demo video goes here once the project is finished. -->
+## Demo
+
+<!-- DEMO VIDEO: replace this line with the link GitHub gives when the video is dropped into the README editor. -->
+
+The demo, scene by scene: an agent sees only its own tools, calls one, is refused one it isn't allowed and the audit log shows the attempt; then a load test makes the autoscaler add gateway copies, and deleting a copy doesn't stop the calls. It runs from [scripts/demo.sh](scripts/demo.sh).
+
+```mermaid
+flowchart LR
+    agent["AI agents"] -->|"MCP + key"| door["front door"]
+    door --> gw["gateway<br/>1 to 5 copies"]
+    gw --> tools["tool servers<br/>notes, sql, tickets"]
+    gw <--> redis[("Redis<br/>rate limits, audit queue")]
+    redis --> audit["audit-service"]
+    audit --> pg[("Postgres")]
+    admin["admin-api"] --> pg
+    gw -. "rules" .-> pg
+    gw -.-> prom["Prometheus, Grafana"]
+```
+
+Everything starts on a local Kubernetes cluster with one command (needs Docker and a filled-in `.env`, see below):
+
+```bash
+make up
+```
+
+Measured on a laptop ([docs/results.md](docs/results.md)):
+
+| | |
+|---|---|
+| Peak load with p99 under 500 ms | 145 tool calls a second (150 agents), 1 to 5 gateway copies |
+| Rolling upgrade under load | 0 failed calls in each of three runs |
+| Time the gateway adds to a call | 14.8 ms at p99 |
+| Audit queue, before and after | p99 1,100 ms before, 830 ms after, at 150 agents on a slower day |
+| audit-service deleted under load | 8,004 calls, 8,004 audit rows, no gaps, no doubles |
+
 
 ## How the parts fit today
 
@@ -251,7 +285,7 @@ Its tools show up as `wiki_read` and `wiki_search` to agents allowed `wiki_*` (s
 
 ### Watch it: Prometheus, Grafana and alerts
 
-`make up` installs [kube-prometheus-stack](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack) 96.11.1 in the `monitoring` namespace, with the parts ToolGate doesn't use turned off ([k8s/monitoring-values.yaml](k8s/monitoring-values.yaml)). The chart file is checked against a SHA-256 and every image is pinned by digest. ToolGate's chart adds what Prometheus should collect and the two alerts ([templates/monitoring.yaml](charts/toolgate/templates/monitoring.yaml)), and the dashboard is [dashboards/toolgate.json](dashboards/toolgate.json).
+`make up` installs [kube-prometheus-stack](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-prometheus-stack) 96.11.1 in the `monitoring` namespace, with the parts ToolGate doesn't use turned off ([k8s/monitoring-values.yaml](k8s/monitoring-values.yaml)). The chart file is checked against a SHA-256 and every image is pinned by digest. ToolGate's chart adds what Prometheus should collect and the three alerts ([templates/monitoring.yaml](charts/toolgate/templates/monitoring.yaml)), and the dashboard is [dashboards/toolgate.json](dashboards/toolgate.json).
 
 The gateway counts, on port 9000 at `/metrics`:
 
@@ -276,7 +310,7 @@ Send steady traffic so the panels move (keys from `k8s/check.sh`):
 
 ![The ToolGate dashboard while sql-server was down](docs/screenshots/step10-dashboard-sql-down.png)
 
-The two alerts: **ToolGateSlowCalls** (p99 above 500 ms for 2 minutes) and **ToolGateFailingCalls** (more than 5% of forwarded calls failing for 2 minutes). `k8s/check-chart.sh` tests both with Prometheus's `promtool` against made-up numbers. See them firing at http://localhost:9093 after `kubectl -n monitoring port-forward svc/monitoring-kube-prometheus-alertmanager 9093:9093`. What to do when one fires is in [docs/runbook.md](docs/runbook.md). To try it, turn sql-server off while the traffic runs, and back on after the alert fires:
+The three alerts: **ToolGateSlowCalls** (p99 above 500 ms for 2 minutes), **ToolGateFailingCalls** (more than 5% of forwarded calls failing for 2 minutes) and **ToolGateAuditBacklog** (audit events piling up in Redis for 5 minutes). `k8s/check-chart.sh` tests all three with Prometheus's `promtool` against made-up numbers. See them firing at http://localhost:9093 after `kubectl -n monitoring port-forward svc/monitoring-kube-prometheus-alertmanager 9093:9093`. What to do when one fires is in [docs/runbook.md](docs/runbook.md). To try it, turn sql-server off while the traffic runs, and back on after the alert fires:
 
 ```bash
 kubectl -n toolgate scale deployment sql --replicas=0
