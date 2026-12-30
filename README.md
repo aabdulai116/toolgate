@@ -4,7 +4,7 @@
 
 ToolGate is a gateway that sits between AI agents and the tool servers they use over MCP (Model Context Protocol). Agents connect to one address instead of to every tool server. The gateway checks each agent's key, shows it only the tools it may use, limits how fast it can call them, and records every call in an audit log.
 
-**Status: work in progress, Step 11 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. GitHub Actions tests every change and publishes the images. It also runs on a local Kubernetes cluster (kind), installed by a Helm chart with one command, where an autoscaler runs 1 to 5 gateway copies that share their rate limit counts in Redis, and CI tests it there too. On the cluster, Prometheus collects the gateway's and the Java services' numbers, a Grafana dashboard shows them, and two alerts with a runbook cover slow and failing calls. A load test measured how much it handles on a laptop; see [docs/results.md](docs/results.md). The full plan is in [docs/PRD.md](docs/PRD.md).
+**Status: Step 12 of 12.** Three tool servers (two in Python, one in Java) and the gateway are built, with keys, tool permissions, rate limits and an audit log. An admin API in Java manages the agents, their keys and their rules in Postgres. The gateway puts an audit event for every call on a Redis queue, and an audit service in Java saves them to Postgres in batches and lets a reviewer search them. Each part runs in its own Docker container, and one command starts everything, with Postgres and Redis. GitHub Actions tests every change and publishes the images. It also runs on a local Kubernetes cluster (kind), installed by a Helm chart with one command, where an autoscaler runs 1 to 5 gateway copies that share their rate limit counts in Redis, and CI tests it there too. On the cluster, Prometheus collects the gateway's and the Java services' numbers, a Grafana dashboard shows them, and three alerts with a runbook cover slow calls, failing calls and a growing audit backlog. A load test measured how much it handles on a laptop; see [docs/results.md](docs/results.md). The full plan is in [docs/PRD.md](docs/PRD.md).
 
 <!-- A 2 minute demo video goes here once the project is finished. -->
 
@@ -16,15 +16,17 @@ flowchart LR
     gateway --> notes["notes-server<br/>port 8001"]
     gateway --> sql["sql-server<br/>port 8002"]
     gateway --> tickets["tickets-server (Java)<br/>port 8003"]
-    gateway --> audit[("Postgres<br/>audit log")]
-    gateway --> redis[("Redis<br/>rate limit counts")]
+    gateway --> redis[("Redis<br/>rate limit counts,<br/>audit stream")]
+    redis --> auditsvc["audit-service (Java)<br/>port 8091"]
+    auditsvc --> audit[("Postgres<br/>audit log")]
+    reviewer["security reviewer<br/>(audit token)"] -->|GET /audit| auditsvc
     gateway -. "reads the rules<br/>every 10 s" .-> rules[("Postgres<br/>agents, keys, rules")]
     admin["you, the admin<br/>(admin token)"] -->|REST over HTTP| adminapi["admin-api (Java)<br/>port 8090"]
     adminapi --> rules
     sql --> shop[("Postgres<br/>shop data, read only")]
 ```
 
-Each box runs in its own Docker container, started together by [docker-compose.yml](docker-compose.yml). Only the gateway and admin-api are reachable from outside, and only from this computer; the tool servers can only be reached by the gateway. The gateway, tickets-server and admin-api also serve their numbers for Prometheus (and the Java ones their health checks) on a second port that isn't published: 9000, 9003 and 9090. Redis holds each agent's rate limit count, so every gateway copy counts against the same limit. If Redis can't be reached, the gateway refuses tool calls rather than letting them through with no limit.
+Each box runs in its own Docker container, started together by [docker-compose.yml](docker-compose.yml). Only the gateway, admin-api and audit-service are reachable from outside, and only from this computer; the tool servers can only be reached by the gateway. The gateway, tickets-server, admin-api and audit-service also serve their numbers for Prometheus (and the Java ones their health checks) on a second port that isn't published: 9000, 9003, 9090 and 9091. Redis holds each agent's rate limit count, so every gateway copy counts against the same limit. If Redis can't be reached, the gateway refuses tool calls rather than letting them through with no limit. Redis also holds the audit stream: the gateway adds one event per call and answers the agent without waiting for Postgres, and audit-service saves the events a moment later (if Redis can't take an event, the gateway writes the row to Postgres itself). Redis keeps the stream on disk, so a restart doesn't lose waiting events.
 
 The agent sees each tool with its server's name in front: `notes_search`, `notes_read`, `sql_list_tables`, `sql_query`, `tickets_search` and `tickets_get`. Which of those it sees depends on its key.
 
@@ -33,8 +35,9 @@ The agent sees each tool with its server's name in front: `notes_search`, `notes
 | [notes-server](servers/notes/notes_server.py) | Python | Searches and reads 20 sample notes. |
 | [sql-server](servers/sql/sql_server.py) | Python | Runs read only `SELECT` queries on a small sample shop database in Postgres, as a database user that can only read. |
 | [tickets-server](servers/tickets/src/main/java/dev/toolgate/tickets/TicketTools.java) | Java (Spring Boot) | Searches and reads 30 sample help desk tickets. The gateway needed no code change to use it, because it only speaks MCP. |
-| [gateway](gateway/gateway_server.py) | Python | One address for all tools. Checks each agent's key, shows and allows only its tools, limits its calls per minute, forwards each call to the right server, and writes an audit row for every call. Reads the agent rules from Postgres every 10 seconds. |
+| [gateway](gateway/gateway_server.py) | Python | One address for all tools. Checks each agent's key, shows and allows only its tools, limits its calls per minute, forwards each call to the right server, and puts an audit event for every call on the Redis stream. Reads the agent rules from Postgres every 10 seconds. |
 | [admin-api](services/admin-api/src/main/java/dev/toolgate/admin/AgentController.java) | Java (Spring Boot) | A REST API for managing agents: add one, set its tools and rate limit, give it a key, turn a key off. Saves everything in Postgres and writes each change to an `admin_log` table. |
+| [audit-service](services/audit-service/src/main/java/dev/toolgate/audit/AuditStream.java) | Java (Spring Boot) | Reads the audit events from the Redis stream, saves them to Postgres in batches, and only then removes them; takes back events a stopped copy left half done. Saving an event twice makes no second row. [GET /audit](services/audit-service/src/main/java/dev/toolgate/audit/AuditController.java) searches the log. |
 
 The tool servers are listed in [toolgate.yaml](toolgate.yaml). The agents live in Postgres and are managed through admin-api. [policy.yaml](policy.yaml) holds the two starting agents, `reader` (notes tools only, 30 calls a minute) and `analyst` (notes, sql and tickets tools, 60 calls a minute), which [scripts/seed_agents.py](scripts/seed_agents.py) loads through admin-api. Only a hash of each key is stored, never the key itself.
 
@@ -50,7 +53,7 @@ python3 -m venv .venv
 cp .env.example .env
 ```
 
-Fill in `.env`: the admin token, the four Postgres passwords and the Redis password. Make the token with the first command, and each password with the second:
+Fill in `.env`: the admin and audit tokens, the five Postgres passwords and the Redis password. Make each token with the first command, and each password with the second:
 
 ```bash
 python3 -c "import secrets; print(secrets.token_hex(32))"
@@ -60,7 +63,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"
 python3 -c "import secrets; print(secrets.token_hex(24))"
 ```
 
-Git ignores `.env`, so the token and passwords never get committed. If you choose your own Redis password, use only letters and digits: the gateway puts it inside an address, where `/`, `#` and `?` have a meaning of their own.
+Git ignores `.env`, so the tokens and passwords never get committed. If you choose your own Redis password, use only letters and digits: the gateway puts it inside an address, where `/`, `#` and `?` have a meaning of their own.
 
 Build and start everything (the first build takes a few minutes):
 
@@ -68,7 +71,14 @@ Build and start everything (the first build takes a few minutes):
 docker compose up --build --wait
 ```
 
-If you ran an earlier step before, your Postgres data was made without the admin tables' user. Reset it once with `docker compose down -v`, then start again. If your `.env` is from before Step 11, add a `REDIS_PASSWORD` line to it; Compose won't start without one.
+If your `.env` is from an earlier step, add the lines it is missing from `.env.example` (`REDIS_PASSWORD` since Step 11, `AUDIT_DB_PASSWORD` and `AUDIT_TOKEN` since Step 12); Compose won't start without them. If your Postgres data is from before Step 12, it has no user for audit-service. Either reset it with `docker compose down -v` (this deletes the data), or add the user and keep the data:
+
+```bash
+set -a; . ./.env; set +a
+docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d toolgate -v audit_password="$AUDIT_DB_PASSWORD" < db/upgrade-step12.sql
+```
+
+The old audit rows stay in `public.audit_log`; new ones go to `audit.audit_log`.
 
 Load the two starting agents from `policy.yaml`. The script creates them through admin-api and prints a new key for each. Put the two `TOOLGATE_..._KEY` lines it prints in `.env` in place of the `tg_replace_me` lines:
 
@@ -130,10 +140,17 @@ Changes reach the gateway within 10 seconds. A key you turn off keeps working un
 
 ### See the logs
 
-Every tool call is written to the audit log, and every admin change to `admin_log`:
+Every tool call is written to the audit log, and every admin change to `admin_log`. Search the audit log through audit-service, newest first. Filters: `agent`, `tool`, `outcome` (`allowed`, `blocked` or `error`), `from` and `to` (times like `2026-12-30T09:00:00Z`) and `limit` (up to 500). If the answer's `next_cursor` isn't null, send it back as `cursor=` with the same filters for the next page:
 
 ```bash
-docker compose exec postgres psql -U postgres -d toolgate -c "SELECT time, agent, tool, outcome, reason, input_bytes FROM audit_log ORDER BY id DESC LIMIT 10"
+set -a; . ./.env; set +a
+curl "http://127.0.0.1:8091/audit?outcome=blocked&limit=5" -H "Authorization: Bearer $AUDIT_TOKEN"
+```
+
+Or read the table directly:
+
+```bash
+docker compose exec postgres psql -U postgres -d toolgate -c "SELECT time, agent, tool, outcome, reason, input_bytes FROM audit.audit_log ORDER BY time DESC LIMIT 10"
 ```
 
 ```bash
@@ -152,7 +169,7 @@ docker compose up -d --wait postgres redis
 .venv/bin/python -m pytest -q --cov --cov-fail-under=80
 ```
 
-The Java tests for admin-api start their own Postgres in Docker with [Testcontainers](https://testcontainers.com). With Colima, tell Testcontainers where Docker is first:
+The Java tests for admin-api start their own Postgres in Docker with [Testcontainers](https://testcontainers.com), and audit-service's a Postgres and a Redis. With Colima, tell Testcontainers where Docker is first:
 
 ```bash
 export DOCKER_HOST=unix://$HOME/.colima/default/docker.sock TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
@@ -162,12 +179,13 @@ export DOCKER_HOST=unix://$HOME/.colima/default/docker.sock TESTCONTAINERS_DOCKE
 
 ```bash
 (cd services/admin-api && ./mvnw verify)
+(cd services/audit-service && ./mvnw verify)
 (cd servers/tickets && ./mvnw verify)
 ```
 
 ## Run it on Kubernetes (kind)
 
-The same parts on a local Kubernetes cluster: Postgres as a StatefulSet, everything else as Deployments, and 1 to 5 copies of the gateway, set by an autoscaler. A Helm chart in [charts/toolgate](charts/toolgate) installs them. Needs Docker (Colima) and a `.env` as above.
+The same parts on a local Kubernetes cluster: Postgres and Redis as StatefulSets, each with a disk of its own, everything else as Deployments, and 1 to 5 copies of the gateway, set by an autoscaler. A Helm chart in [charts/toolgate](charts/toolgate) installs them. Needs Docker (Colima) and a `.env` as above.
 
 ```bash
 make tools
@@ -199,6 +217,19 @@ admin-api has no route from outside the cluster. To use it, `kubectl port-forwar
 kubectl -n toolgate port-forward svc/admin-api 18090:8090 &
 set -a; . ./.env; set +a
 curl http://127.0.0.1:18090/agents -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+audit-service is reached the same way, on 18091:
+
+```bash
+kubectl -n toolgate port-forward svc/audit-service 18091:8091 &
+curl "http://127.0.0.1:18091/audit?outcome=blocked&limit=5" -H "Authorization: Bearer $AUDIT_TOKEN"
+```
+
+A cluster whose Postgres was made before Step 12 has no user for audit-service, and the gateway keeps restarting until there is one. Add it once, then run `make up` again:
+
+```bash
+kubectl -n toolgate exec -i postgres-0 -- psql -v ON_ERROR_STOP=1 -U postgres -d toolgate -v audit_password="$AUDIT_DB_PASSWORD" < db/upgrade-step12.sql
 ```
 
 ### Add a tool server
@@ -277,6 +308,13 @@ To check that upgrading the gateway loses no calls, this runs the load test, reb
 k8s/upgrade-under-load.sh 50 4
 ```
 
+To check that no audit row is lost when audit-service dies, this runs the load test, stops audit-service in the middle, and compares the audit rows with the calls the load test got answers to. `delete` deletes the pod at once, as a node failure would; `kill` kills its Java process so it restarts in the same pod:
+
+```bash
+k8s/audit-kill-test.sh delete 50 3
+k8s/audit-kill-test.sh kill 50 3
+```
+
 The results, with the exact commands, are in [docs/results.md](docs/results.md).
 
 ## CI/CD
@@ -284,9 +322,9 @@ The results, with the exact commands, are in [docs/results.md](docs/results.md).
 [.github/workflows/ci.yml](.github/workflows/ci.yml) runs on every pull request and every push to `main`:
 
 1. **Python:** ruff, then all pytest tests against Postgres and Redis, failing under 80% coverage. This includes the test that several gateway copies share one rate limit.
-2. **Java:** `./mvnw verify` for tickets-server and admin-api, failing under 80% coverage.
-3. **Kubernetes:** checks the chart and tests the alert rules, runs `make up` on a kind cluster inside the runner, then `k8s/check.sh`: an allowed call through the front door works, a blocked one is refused, a wrong key is turned away, and Prometheus collects all of it and has both alerts.
-4. **Images**, only once Python and Java pass: builds the five images and scans each with [Trivy](https://trivy.dev), failing on any critical security hole that has a fix. On `main` it then publishes them to GitHub Container Registry as `ghcr.io/aabdulai116/toolgate-<service>:<commit>`.
+2. **Java:** `./mvnw verify` for tickets-server, admin-api and audit-service, failing under 80% coverage. audit-service's tests include a crash before XACK still ending with exactly one row.
+3. **Kubernetes:** checks the chart and tests the alert rules, runs `make up` on a kind cluster inside the runner, then `k8s/check.sh`: an allowed call through the front door works, a blocked one is refused, a wrong key is turned away, and Prometheus collects all of it and has all three alerts.
+4. **Images**, only once Python and Java pass: builds the six images and scans each with [Trivy](https://trivy.dev), failing on any critical security hole that has a fix. On `main` it then publishes them to GitHub Container Registry as `ghcr.io/aabdulai116/toolgate-<service>:<commit>`.
 
 Every action is pinned to a full commit SHA.
 
