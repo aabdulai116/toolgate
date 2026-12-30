@@ -1,6 +1,6 @@
 # ToolGate design
 
-Status: Step 11 of 12. Two Python tool servers, one Java tool server, the gateway and the Java admin API exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls with counts kept in Redis, and writes an audit log to Postgres. It reads the agent rules from Postgres, where admin-api manages them. GitHub Actions tests every change and publishes the images. The same parts also run on a local kind cluster, installed by a Helm chart, where an autoscaler runs 1 to 5 gateway copies; CI starts a kind cluster and calls tools through it on every change. On the cluster, Prometheus collects numbers from the gateway and the two Java services, Grafana shows them on one dashboard, and two alert rules cover slow and failing calls. A Locust load test runs inside the cluster; its results are in `docs/results.md`. Sections marked *(planned)* describe parts that are not built yet.
+Status: Step 12 of 12. Two Python tool servers, one Java tool server, the gateway, the Java admin API and the Java audit service exist, each in its own Docker image, and Docker Compose runs them with Postgres and Redis. The gateway checks agent keys, filters tools, rate limits calls with counts kept in Redis, and puts an audit event for every call on a Redis stream, which audit-service saves to Postgres and lets a reviewer search. It reads the agent rules from Postgres, where admin-api manages them. GitHub Actions tests every change and publishes the images. The same parts also run on a local kind cluster, installed by a Helm chart, where an autoscaler runs 1 to 5 gateway copies; CI starts a kind cluster and calls tools through it on every change. On the cluster, Prometheus collects numbers from the gateway and the three Java services, Grafana shows them on one dashboard, and three alert rules cover slow and failing calls and a growing audit backlog. A Locust load test runs inside the cluster; its results are in `docs/results.md`. Sections marked *(planned)* describe parts that are not built yet.
 
 ## Problem
 
@@ -29,10 +29,10 @@ AI agents do work by calling tools over MCP (Model Context Protocol). When every
 | sql-server | Python | built | `list_tables()` and `query(sql)`, read only, over the sample shop database in Postgres. Port 8002. |
 | gateway | Python | built (Steps 2–3) | The single address agents use. Checks keys, filters tools, rate limits, audits, and forwards calls. Port 8000. |
 | tickets-server | Java | built (Step 4) | `search(query)` and `get(id)` over 30 sample help desk tickets. Spring Boot with Spring AI. Port 8003. |
-| postgres | (Postgres 18.7) | built (Step 5) | Holds two databases: `shop` (sample data for sql-server) and `toolgate` (the audit log). |
-| redis | (Redis 8.8.6) | used since Step 11 | Holds the rate limit counts, shared by every gateway copy. |
+| postgres | (Postgres 18.7) | built (Step 5) | Holds two databases: `shop` (sample data for sql-server) and `toolgate` (the audit log and the agent rules). |
+| redis | (Redis 8.8.6) | used since Step 11 | Holds the rate limit counts, shared by every gateway copy, and (since Step 12) the `audit` stream of events not yet saved. |
 | admin-api | Java | built (Step 6) | REST API that manages agents, keys and rules in Postgres. Port 8090. |
-| audit-service | Java | *(planned, Step 12)* | Saves audit events from a Redis queue to Postgres. |
+| audit-service | Java | built (Step 12) | Saves audit events from the Redis stream to Postgres in batches, and answers `GET /audit` searches. Port 8091. |
 
 All servers speak MCP version 2026-07-28 over Streamable HTTP at the path `/mcp`. In that version each request stands on its own, with no session kept between calls.
 
@@ -55,17 +55,17 @@ For each agent the rules hold: SHA-256 hashes of its keys, the tools it may use 
 3. **Permission.** The tool list an agent gets shows only the tools it may use. Every call is checked again before it's forwarded, so guessing a hidden tool's name doesn't help. A hidden tool and a made-up name get the same "not permitted" answer, so the reply doesn't reveal which hidden tools exist.
 4. **Forward**, as in Step 2.
 
-**Audit log.** One Postgres row per tool call and per refused request: time, agent, method, tool, outcome (`allowed`, `blocked` or `error`), reason, duration, and the size of the inputs in bytes. The inputs themselves are never stored, because they can hold private data. Error reasons from tool servers are cut to 200 characters, because they can echo parts of the inputs. `tools/list` requests are not audited, because they don't call any tool.
+**Audit log.** One Postgres row per tool call and per refused request: a call ID, time, agent, method, tool, outcome (`allowed`, `blocked` or `error`), reason, duration, and the size of the inputs in bytes. The inputs themselves are never stored, because they can hold private data. Error reasons from tool servers are cut to 200 characters, because they can echo parts of the inputs. `tools/list` requests are not audited, because they don't call any tool. Since Step 12 the gateway doesn't write the row itself; see "The audit queue (Step 12)".
 
 **Why plain SHA-256 for keys:** slow password hashes such as bcrypt exist to stop guessing of short passwords that people choose. Our keys are 256-bit random strings (made by admin-api with Java's `SecureRandom`), which can't be guessed, so a fast hash is enough and keeps each request fast.
 
 **Known gaps (accepted for now):**
 - Requests with a wrong key aren't rate limited, because there's no agent to count them against. Each one also writes an audit row, so a flood of bad requests can grow the audit log. Guessing a key is not practical, but the flood is. Not addressed in Step 8 (the PRD's Step 8 doesn't cover it); a limit per caller address at the front door is one option for later.
 - (Fixed in Step 11.) The rate limit lived in one gateway's memory, so two copies each kept their own count: in Step 8 the reader agent (30 calls a minute) got 60 of 60 calls through the front door. With the count in Redis, the same test gave 32 of 60.
-- If writing an audit row fails, the gateway logs the error and still returns the call's result. The call has already happened by then, so failing it would not undo it. A broken audit log at startup stops the gateway with a clear error.
-- The audit log grows without limit. Step 12 puts a queue in front of it.
+- If an audit entry can't be written anywhere (since Step 12: neither to Redis nor straight to Postgres), the gateway logs the whole entry, counts it as `lost` and still returns the call's result. The call has already happened by then, so failing it would not undo it. A missing audit table at startup stops the gateway with a clear error.
+- The audit log grows without limit. Step 12 put a queue in front of it, which takes the database off each call's path but keeps every row; nothing deletes old rows yet.
 - Changing an agent's rate limit keeps the tokens it has saved, up to the new limit. Lowering a limit takes effect at once; raising it lets the bucket fill at the new rate rather than filling it at once.
-- Every tool call waits for its audit row. If Postgres is down, each call waits up to 2 seconds for the write to give up, then still returns its result.
+- (Changed in Step 12.) Every tool call waited for its audit row in Postgres; if Postgres was down, each call waited up to 2 seconds. Now a call waits only for one XADD to Redis, which it already needs for the rate limit.
 
 ## tickets-server, the Java tool server (Step 4)
 
@@ -152,19 +152,20 @@ Choices:
 
 ## Kubernetes on kind (Steps 8 and 9)
 
-Everything runs in the `toolgate` namespace. In Step 8 it was one plain YAML file per part; since Step 9 a Helm chart, `charts/toolgate`, makes them (see "The Helm chart" below). `k8s/up.sh` makes the rest from the real files, before it installs the chart: the `toolgate-db` ConfigMap from `db/` and the `toolgate-secrets` Secret from six values in `.env` (Step 11 added `REDIS_PASSWORD`).
+Everything runs in the `toolgate` namespace. In Step 8 it was one plain YAML file per part; since Step 9 a Helm chart, `charts/toolgate`, makes them (see "The Helm chart" below). `k8s/up.sh` makes the rest from the real files, before it installs the chart: the `toolgate-db` ConfigMap from `db/` and the `toolgate-secrets` Secret from eight values in `.env` (Step 11 added `REDIS_PASSWORD`, Step 12 `AUDIT_DB_PASSWORD` and `AUDIT_TOKEN`).
 
 | Part | Kind | Copies | Notes |
 |---|---|---|---|
 | postgres | StatefulSet + headless Service | 1 | 1 Gi disk of its own; `db/init.sh` sets it up on first start, as in Compose |
-| redis | Deployment | 1 | Rate limit counts (since Step 11); password from the Secret |
+| redis | StatefulSet (since Step 12) | 1 | Rate limit counts (since Step 11) and the audit stream (since Step 12); 1 Gi disk for its append-only file; password from the Secret |
 | notes, sql, tickets | Deployment | 1 each | No route from outside |
 | admin-api | Deployment | 1 | No route from outside; reached with `kubectl port-forward` |
+| audit-service | Deployment | 1 | No route from outside; reached with `kubectl port-forward` |
 | gateway | Deployment | 1 to 5 | The only part behind the front door; the autoscaler sets the count (since Step 11) |
 
-- **Same locks as Compose** for our four services: user 10001, read-only files, no Linux capabilities, no privilege escalation, plus the default seccomp profile. Each pod also gets no Kubernetes API token (`automountServiceAccountToken: false`), and `enableServiceLinks: false`, so Kubernetes doesn't add variables like `REDIS_PORT` that can clash with settings programs read.
+- **Same locks as Compose** for our services: user 10001, read-only files, no Linux capabilities, no privilege escalation, plus the default seccomp profile. Each pod also gets no Kubernetes API token (`automountServiceAccountToken: false`), and `enableServiceLinks: false`, so Kubernetes doesn't add variables like `REDIS_PORT` that can clash with settings programs read.
 - **Probes.** Python services: `/healthz` for readiness and liveness. Java services: Spring Boot's `/actuator/health/liveness` and `/readiness` (on the `metrics` port since Step 10), with a startup probe allowing 60 seconds. Postgres: `pg_isready` over TCP, so it isn't ready until the first-start scripts finish. Bug found: admin-api's token check only let `/actuator/health` through, so Kubernetes' liveness probe got 401 and kept restarting a healthy admin-api. Fixed by allowing the two probe paths exactly (still GET only, still refusing path tricks), with a test that failed first.
-- **Start order.** Kubernetes has no `depends_on`. The gateway and admin-api exit while Postgres or admin-api's tables aren't there yet, and Kubernetes restarts them until they are: a fresh start shows two to four restarts, then everything is ready in about a minute.
+- **Start order.** Kubernetes has no `depends_on`. The gateway, admin-api and audit-service exit while Postgres, admin-api's tables or (since Step 12) the audit table aren't there yet, and Kubernetes restarts them until they are: a fresh start shows two to four restarts, then everything is ready in about a minute.
 - **Images** are loaded with `kind load docker-image` and use `imagePullPolicy: Never`, so pods run exactly what was built locally. A rebuilt image keeps its `:dev` tag, so in Step 8 the pods kept running the old one until the Deployment was restarted by hand, and the README's "run it again after rebuilding an image" was wrong (checked in Step 9: the new image reached the node, the pod didn't change). Since Step 9, `up.sh` passes each image's ID to the chart, which puts it on the pods that use it, so `make up` after a rebuild replaces exactly those pods.
 
 ### The front door on a Mac
@@ -195,8 +196,9 @@ flowchart LR
     gateway["gateway x2<br/>:9000/metrics"] --> prom["Prometheus<br/>every 15 s"]
     tickets["tickets-server<br/>:9000/actuator/prometheus"] --> prom
     adminapi["admin-api<br/>:9000/actuator/prometheus"] --> prom
+    auditsvc["audit-service<br/>:9000/actuator/prometheus"] --> prom
     prom --> grafana["Grafana<br/>ToolGate dashboard"]
-    prom -->|2 alert rules| am["Alertmanager"]
+    prom -->|3 alert rules| am["Alertmanager"]
 ```
 
 - **Stack.** kube-prometheus-stack 96.11.1 in its own `monitoring` namespace, installed by `k8s/up.sh` before ToolGate's chart (whose ServiceMonitors and PrometheusRule need the types it adds). Settings in `k8s/monitoring-values.yaml`: node-exporter, kube-state-metrics, the built-in Kubernetes alerts and dashboards and the scraping of Kubernetes' own parts are off. They cost memory in a 6 GB VM, ToolGate doesn't use them, and several of the built-in alerts fire on kind for reasons unrelated to ToolGate. Collection and rule checks every 15 seconds, one day of history.
@@ -210,14 +212,16 @@ flowchart LR
   | `toolgate_tool_call_duration_seconds` | tool | Only calls sent to a tool server. Blocked calls answer in microseconds and would hide slow servers. Prometheus's default buckets, which include 0.5 s exactly, the alert's line. |
   | `toolgate_blocked_calls_total` | reason | `not_permitted`, `rate_limited`, `bad_key`. `bad_key` counts every refused HTTP request, not only tool calls, because the key is checked before the request is read. |
   | `toolgate_upstream_errors_total` | server, kind | `unavailable`, `timeout`, `rejected`, and `tool_error` (the tool answered with an error, usually bad input). |
+  | `toolgate_audit_writes_total` | path | Since Step 12: `queue` (the Redis stream), `database` (straight to Postgres because Redis failed) or `lost` (both failed). All three start at 0. |
 
-- **Java metrics.** Micrometer's Prometheus registry (1.18.1, from Spring Boot's list) adds JVM and HTTP request numbers to tickets-server and admin-api. No custom metrics: the gateway already counts every tool call.
+- **Java metrics.** Micrometer's Prometheus registry (1.18.1, from Spring Boot's list) adds JVM and HTTP request numbers to tickets-server, admin-api and audit-service. Only audit-service has its own: `toolgate_audit_backlog` (events waiting in the stream, read from Redis on each scrape, -1 when Redis can't be asked) and counters for events saved, already saved (`repeated`), claimed from a stopped copy, moved to `audit-dead`, and failed rounds.
 - **Alerts** (`templates/monitoring.yaml`, thresholds in `values.yaml`):
   - `ToolGateSlowCalls`: p99 of forwarded calls above 500 ms for 2 minutes (warning).
   - `ToolGateFailingCalls`: more than 5% of forwarded calls failing for 2 minutes (critical). Failing means `unavailable`, `timeout` or `rejected`, and since Step 11 also calls refused because Redis couldn't be reached (found in the Step 11 bug hunt: those calls never reach a tool server, so a Redis outage failed every call and the alert stayed quiet). Blocked calls are left out of both sides of the ratio, so a flood of blocked calls can't hide real failures; `tool_error` is left out because it is the agent's input, not an outage. With no traffic the ratio has no value and nothing fires.
-  - Both are tested with `promtool test rules` (`k8s/alert-rules-test.yaml`, eight cases). Each rule was broken on purpose once to check the tests catch it.
+  - `ToolGateAuditBacklog` (Step 12, critical): for 5 minutes, either more than 1,000 events waiting and the backlog still growing, or audit-service reporting -1 (it can't read Redis), or no audit-service numbers at all (nothing is saving events). A large backlog that is shrinking or steady is audit-service catching up, so it doesn't fire.
+  - All three are tested with `promtool test rules` (`k8s/alert-rules-test.yaml`, thirteen cases). Each rule was broken on purpose once to check the tests catch it.
 - **Dashboard.** `dashboards/toolgate.json`, four panels, with the Prometheus data source as a variable so the file imports into any Grafana. A chart can only read its own folder, so `up.sh` loads the file as a ConfigMap that Grafana's sidecar picks up. Grafana's stored copy matched the file except for the `id` Grafana assigns.
-- **Checks.** `k8s/check.sh` asks Prometheus, through a port-forward, whether the gateway, admin-api and tickets-server targets are up, whether both alerts are loaded and whether the calls it just made were counted. Removing the gateway ServiceMonitor's `release` label made it fail with "no healthy gateway target".
+- **Checks.** `k8s/check.sh` asks Prometheus, through a port-forward, whether the gateway, admin-api, audit-service and tickets-server targets are up, whether all three alerts are loaded and whether the calls it just made were counted. Removing the gateway ServiceMonitor's `release` label made it fail with "no healthy gateway target".
 - **Access.** Grafana, Prometheus and Alertmanager have no route from outside the cluster; they are reached with `kubectl port-forward` on 127.0.0.1. Grafana's admin password comes from `.env` through a Secret made by `up.sh`, so it isn't in any values file or in Helm's history.
 - **Known gap.** Alertmanager has no receiver: alerts show on its page and go nowhere else (see `docs/postmortems/2026-12-28-sql-server-down.md`).
 - **The drill.** With sql-server scaled to zero, `ToolGateFailingCalls` went pending after about 30 seconds and fired 2.5 minutes after the break. Latency didn't move, because refused connections fail fast; only the error alert catches that kind of outage.
@@ -257,6 +261,36 @@ A plain rolling upgrade of the gateway under 50 agents failed 24 calls. Two thin
 
 `k8s/upgrade-under-load.sh` runs the load test, rebuilds the gateway image after a minute and runs `up.sh` (`helm upgrade`), then checks every old copy was replaced.
 
+## The audit queue (Step 12)
+
+Until Step 11 the gateway wrote each audit row to Postgres before it answered the agent. Since Step 12 the gateway is the producer and audit-service the consumer of a Redis stream named `audit`:
+
+```mermaid
+flowchart LR
+    gw["gateway"] -->|"XADD audit (one event per call)"| stream[("Redis stream<br/>audit")]
+    gw -.->|"only if Redis fails"| pg[("Postgres<br/>audit.audit_log")]
+    stream -->|"XREADGROUP, up to 100"| svc["audit-service"]
+    svc -->|"one batch insert,<br/>ON CONFLICT DO NOTHING"| pg
+    svc -->|"then XACKDEL"| stream
+    reviewer["security reviewer"] -->|"GET /audit + AUDIT_TOKEN"| svc
+```
+
+- **The event.** The gateway gives every call a random UUID, the call ID, and the time the call ended, then sends the fields with one `XADD` (`gateway/audit_queue.py`). The call waits only for that command, on the same Redis connection the rate limit already uses. A missing value (no agent for a bad key, for example) is left out of the event, because Redis can't store "no value".
+- **If Redis can't take it,** the gateway writes the row straight to Postgres with the same call ID, and counts `database` in `toolgate_audit_writes_total`. Agreed with Amos. When Redis is down, tool calls are refused anyway (Step 11), but each refusal still needs its row. A timeout doesn't prove the `XADD` failed, so an event can reach both Redis and Postgres; the unique call ID keeps that to one row.
+- **Who owns the table.** audit-service, which logs in as a new role, `toolgate_audit`, and makes `audit.audit_log` with Flyway, as admin-api does with its tables. A change from the PRD, agreed with Amos: until Step 11 the table was made by `db/toolgate.sql`, which only runs on an empty database, so a new column would never reach an existing one. The migration grants the gateway `INSERT` and `SELECT` on that one table (for the fallback and for its tests); a default privilege on the schema would also have covered Flyway's own history table. `db/upgrade-step12.sql` adds the role and schema to a database made before Step 12, and leaves the old `public.audit_log` as it was.
+- **Reading in batches.** One loop on its own thread (`AuditStream.java`). Each round reads up to 100 events as a member of the consumer group `audit-service`, saves them with one `JdbcTemplate.batchUpdate`, and only then acknowledges them. The PRD named Spring's `StreamMessageListenerContainer`; we checked its jar (Spring Data Redis 4.2.1) and its listener only has `onMessage(record)`, one record at a time, which doesn't fit "save a batch, then acknowledge it". A blocking read (`BLOCK`) also takes a new Redis connection for each call in Spring Data Redis, so the loop reads without blocking and pauses 200 ms when the stream is empty.
+- **Acknowledge and delete.** A change from the PRD, agreed with Amos: audit-service sends `XACKDEL` (Spring's `acknowledgeAndDelete`), which acknowledges the events and deletes them from the stream in one command. With only `XACK` every saved event would stay in Redis forever, so its memory and its append-only file would keep growing. Nothing ever trims the stream with `MAXLEN`, which could drop events nobody has saved. Because saved events are deleted, the stream's length is exactly the backlog.
+- **Crashes.** Events read but not acknowledged stay in the group's pending list. Each round first reads this copy's own pending events (from ID `0`), which covers a failed batch insert and a container restarted under the same name. Every 10 seconds it also asks `XPENDING` for events another consumer has left alone for over 30 seconds and takes them with `XCLAIM`, which covers a pod replaced under a new name (in Kubernetes the consumer name is the pod's name). Spring Data Redis has no call for `XAUTOCLAIM`, as the PRD said. 30 seconds is long enough that a copy still working on its batch keeps it.
+- **Saving twice is harmless.** `call_id` is unique, and the insert says `ON CONFLICT (call_id) DO NOTHING`, so an event saved, then claimed and saved again after a crash, is still one row. audit-service counts those as `toolgate_audit_repeated_total`.
+- **Events that can't be saved** (a missing call ID, an unknown outcome: only a gateway bug could make one) are moved to a second stream, `audit-dead`, with the problem written next to them, and counted. Otherwise one bad event would fail its batch on every retry and block everything behind it.
+- **Redis must keep the events.** Redis now writes every change to its append-only file, flushed to disk once a second (`appendfsync everysec`, Redis's default), on a volume in Compose and a 1 Gi disk of its own in Kubernetes, where it became a StatefulSet. A Redis crash can lose up to about one second of events that the gateway already counted as sent; `always` would lose none but write to disk on every event. Agreed with Amos. Redis also refuses new writes past `maxmemory` 160 MB (limit 256 Mi), instead of being killed for using too much memory; the backlog alert fires long before.
+- **Redis's CPU.** Every tool call now waits on Redis twice: the rate limit, then the audit event. Redis uses little CPU, but when the node is busy, Kubernetes shares CPU by what each pod asked for, and at 50m Redis waited its turn long enough for gateway calls to time out under the load test. It asks for 250m now; `docs/results.md` has the before and after.
+- **A stream that disappears.** Bug found by the tests: if the stream or the group is gone (a Redis that lost its data, or a deleted key), every read fails with `NOGROUP`, and the loop had remembered that it already made the group. It now makes the group again after `NOGROUP`.
+- **The search API.** `GET /audit` on port 8091, with `agent`, `tool`, `outcome`, `from` (included) and `to` (not included, both ISO 8601 with an offset), `limit` (1 to 500, default 50) and `cursor`. Newest first. Pages follow the last row's `(time, id)`, given back as an opaque `next_cursor`, not `OFFSET`, so rows saved while someone pages can't make a row appear twice or be skipped. It needs `Authorization: Bearer <AUDIT_TOKEN>`, a token separate from admin-api's, so a reviewer can read the log without being able to change agents. Health and Prometheus are on the management port, as for admin-api.
+- **One copy.** audit-service runs as one pod. A second would share the work through the consumer group without any change, but one keeps up with the load test (see `docs/results.md`).
+
+Before-and-after numbers and the crash test are in `docs/results.md`.
+
 ## Tradeoffs
 
 **1. Python for the gateway, Java for three services.** Python is the language I already know, and the MCP docs list its SDK as Tier 1 (the Java SDK is Tier 2), so the gateway, the core of the project, gets built without also learning a new language. Java was named in 10 of the 16 internship postings I read, so the tickets server, admin API and audit service are in Java. The cost is two toolchains (pip and Maven), two test setups and two sets of Docker images. It also proves something useful: the gateway only speaks MCP, so it doesn't care what language a tool server uses.
@@ -266,6 +300,8 @@ A plain rolling upgrade of the gateway under 50 agents failed 24 calls. Two thin
 **3. Tests need a running Postgres.** The tests use the same Postgres as the real system, so they can't pass with SQLite while the real thing breaks, and the read only rules are tested against Postgres itself. The cost: `docker compose up -d postgres` before `pytest`, and CI will need a Postgres service (Step 7).
 
 **4. Rules are read every 10 seconds, not on every call.** Reading them on a timer keeps the database out of every tool call: no extra query per call, and a slow or restarting Postgres doesn't slow calls or lock agents out. The cost: a change takes up to 10 seconds to reach the gateway, so a key you turn off keeps working for up to 10 seconds (in six timed tries it was refused after 1.8 to 6.5 seconds), and a new key works only after the next read. The PRD said 30 seconds; we chose 10 to shorten that window, at the cost of one small set of queries every 10 seconds per gateway. Reading on every call would close the window completely but put Postgres in the path of every request.
+
+**5. The audit log goes through a queue.** The agent gets its answer without waiting for Postgres, and a slow or restarting Postgres no longer slows tool calls: events wait in Redis and are saved when it is back. The cost: a row shows up a moment after the call (`saved_at` minus `time`; about 0.1 to 0.2 seconds when idle), a reviewer searching right after a call may not see it yet, and we now depend on Redis to hold events until they are saved, so Redis needs a disk, a memory limit and an alert, and a Redis crash can lose up to about a second of events. It is also one more service to run and watch.
 
 ## Decisions log
 
@@ -311,3 +347,10 @@ A plain rolling upgrade of the gateway under 50 agents failed 24 calls. Two thin
 - **Step 11:** the rate limit uses Redis's clock, not each gateway's, so copies agree on time.
 - **Step 11:** zero-loss upgrades use uvicorn's built-in lame duck mode instead of a `preStop` sleep. It covers the same gap and also moves clients off connections they keep open.
 - **Step 11:** calls refused because Redis is down count as failing calls in `ToolGateFailingCalls`. Otherwise a Redis outage would fail every call with no alert.
+- **Step 12:** if Redis can't take an audit event, the gateway writes the row straight to Postgres with the same call ID. Agreed with Amos.
+- **Step 12:** audit-service owns the audit table, with its own role and Flyway, instead of `db/toolgate.sql`. Agreed with Amos.
+- **Step 12:** audit-service reads in a plain loop instead of `StreamMessageListenerContainer`, whose listener takes one record at a time (checked in the Spring Data Redis 4.2.1 jar). Agreed with Amos.
+- **Step 12:** saved events are acknowledged and deleted in one command (`XACKDEL`), so the stream holds only the backlog and doesn't grow forever. Agreed with Amos.
+- **Step 12:** Redis's append-only file is flushed once a second (`everysec`), accepting up to about a second of lost events on a Redis crash. Agreed with Amos.
+- **Step 12:** the search API has its own token, separate from admin-api's.
+- **Step 12:** Redis asks for 250m of CPU instead of 50m, found by the before-and-after load test.

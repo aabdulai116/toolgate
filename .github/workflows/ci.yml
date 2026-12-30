@@ -67,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [servers/tickets, services/admin-api]
+        project: [servers/tickets, services/admin-api, services/audit-service]
     defaults:
       run:
         working-directory: ${{ matrix.project }}
@@ -83,9 +83,9 @@ jobs:
           cache: maven
           cache-dependency-path: ${{ matrix.project }}/pom.xml
 
-      # Compiles, runs the JUnit tests (admin-api's start a Postgres with
-      # Testcontainers, which works on this runner as is) and fails under
-      # 80% line coverage.
+      # Compiles, runs the JUnit tests (admin-api's start a Postgres, and
+      # audit-service's a Postgres and a Redis, with Testcontainers, which
+      # works on this runner as is) and fails under 80% line coverage.
       - name: Build and test
         run: ./mvnw -B verify
 
@@ -118,7 +118,7 @@ jobs:
       - name: Install kind, kubectl and Helm
         run: scripts/install-k8s-tools.sh
 
-      # Also tests the two alert rules with promtool, from the pinned
+      # Also tests the three alert rules with promtool, from the pinned
       # Prometheus image.
       - name: Check the chart
         env:
@@ -128,7 +128,7 @@ jobs:
       - name: Make a .env for this run
         run: scripts/make-test-env.sh
 
-      # Builds the five images, creates the cluster, loads the images into
+      # Builds the six images, creates the cluster, loads the images into
       # it, starts cloud-provider-kind, installs Prometheus, Grafana and
       # Alertmanager, and installs the chart.
       - name: make up
@@ -186,6 +186,9 @@ jobs:
           - service: admin-api
             context: services/admin-api
             dockerfile: services/admin-api/Dockerfile
+          - service: audit-service
+            context: services/audit-service
+            dockerfile: services/audit-service/Dockerfile
     env:
       # ghcr.io needs a lowercase name; this account's name already is.
       IMAGE: ghcr.io/${{ github.repository_owner }}/toolgate-${{ matrix.service }}:${{ github.sha }}

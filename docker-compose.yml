@@ -1,4 +1,4 @@
-# Runs all of ToolGate: four services of ours plus Postgres and Redis.
+# Runs all of ToolGate: five services of ours plus Postgres and Redis.
 #   docker compose up --build
 # Passwords and keys come from .env (see .env.example), never from this file.
 # Only the gateway and Postgres are reachable from this computer, and only on
@@ -7,7 +7,7 @@
 name: toolgate
 
 services:
-  # Settings shared by our four services: no file writes, no Linux
+  # Settings shared by our services: no file writes, no Linux
   # capabilities, and no way to gain more rights than they start with.
   notes:
     build:
@@ -77,6 +77,33 @@ services:
       postgres:
         condition: service_healthy
 
+  audit-service:
+    build:
+      context: services/audit-service
+    image: toolgate/audit-service:dev
+    environment:
+      AUDIT_DATABASE_URL: jdbc:postgresql://postgres:5432/toolgate
+      AUDIT_DB_PASSWORD: ${AUDIT_DB_PASSWORD:?set AUDIT_DB_PASSWORD in .env}
+      AUDIT_TOKEN: ${AUDIT_TOKEN:?set AUDIT_TOKEN in .env}
+      REDIS_HOST: redis
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    ports:
+      # Published, on this computer only, so you can search the log with curl.
+      - "127.0.0.1:8091:8091"
+    <<: *locked-down
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:9091/actuator/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
   gateway:
     build:
       context: .
@@ -100,6 +127,10 @@ services:
       # the gateway reads them as soon as it starts.
       admin-api:
         condition: service_healthy
+      # audit-service makes the audit table (with Flyway), which the gateway
+      # checks for when it starts.
+      audit-service:
+        condition: service_healthy
       notes:
         condition: service_healthy
       sql:
@@ -114,6 +145,7 @@ services:
       GATEWAY_DB_PASSWORD: ${GATEWAY_DB_PASSWORD:?set GATEWAY_DB_PASSWORD in .env}
       SQL_READER_DB_PASSWORD: ${SQL_READER_DB_PASSWORD:?set SQL_READER_DB_PASSWORD in .env}
       ADMIN_DB_PASSWORD: ${ADMIN_DB_PASSWORD:?set ADMIN_DB_PASSWORD in .env}
+      AUDIT_DB_PASSWORD: ${AUDIT_DB_PASSWORD:?set AUDIT_DB_PASSWORD in .env}
     volumes:
       - postgres-data:/var/lib/postgresql
       - ./db:/toolgate-db:ro
@@ -130,14 +162,18 @@ services:
       retries: 30
 
   redis:
-    # The gateway copies' shared rate limit counts. Nothing here needs to
-    # survive a restart (an agent's bucket just starts full again), so Redis
-    # saves nothing to disk.
+    # The gateway copies' shared rate limit counts, and the audit queue. The
+    # queue holds events audit-service hasn't saved yet, so Redis writes every
+    # change to its append-only file, flushed to disk once a second, and keeps
+    # it on a volume. A Redis crash can lose up to about one second of events;
+    # see design.md.
     image: redis:8.8.6-alpine@sha256:4b830f6ad71812b89ad3b7763b41db50258020b466deed3be33cfd60b40a0180
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env (see .env.example)}
     # The password goes in on stdin, so it isn't in the process list.
-    command: ["sh", "-c", 'printf "requirepass %s\n" "$$REDIS_PASSWORD" | redis-server - --save "" --appendonly no']
+    command: ["sh", "-c", 'printf "requirepass %s\n" "$$REDIS_PASSWORD" | redis-server - --save "" --appendonly yes --appendfsync everysec']
+    volumes:
+      - redis-data:/data
     # For the tests, and only from this computer.
     ports:
       - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
@@ -159,3 +195,4 @@ services:
 
 volumes:
   postgres-data:
+  redis-data:

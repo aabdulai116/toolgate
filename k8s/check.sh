@@ -149,14 +149,14 @@ def missing_things():
     for target in ask("/api/v1/targets?state=active")["activeTargets"]:
         if target["labels"].get("namespace") == "toolgate" and target["health"] == "up":
             healthy_jobs.add(target["labels"].get("job"))
-    for job in ["gateway", "admin-api", "tickets"]:
+    for job in ["gateway", "admin-api", "audit-service", "tickets"]:
         if job not in healthy_jobs:
             missing.append(f"no healthy {job} target")
     alerts = set()
     for group in ask("/api/v1/rules")["groups"]:
         for rule in group["rules"]:
             alerts.add(rule["name"])
-    for alert in ["ToolGateSlowCalls", "ToolGateFailingCalls"]:
+    for alert in ["ToolGateSlowCalls", "ToolGateFailingCalls", "ToolGateAuditBacklog"]:
         if alert not in alerts:
             missing.append(f"alert {alert} not loaded")
     # The calls this script just made, as the gateway counted them.
@@ -185,7 +185,7 @@ for line in missing:
 sys.exit(1 if missing else 0)
 PYTHON_END
 then
-  pass "Prometheus collects from the gateway, admin-api and tickets, counted the calls above and has both alerts"
+  pass "Prometheus collects from the gateway, admin-api, audit-service and tickets, counted the calls above and has all three alerts"
 else
   cat "$WORK/prometheus.log"
   fail "Prometheus is missing ToolGate's numbers or alerts"

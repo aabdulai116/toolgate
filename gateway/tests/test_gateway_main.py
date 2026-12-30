@@ -4,7 +4,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from conftest import postgres_conninfo, test_redis_url
+import psycopg
+
+from conftest import AUDIT_MIGRATIONS_FOLDER, postgres_conninfo, test_redis_url
 
 GATEWAY_SCRIPT = Path(__file__).parents[1] / "gateway_server.py"
 COMMON_FOLDER = Path(__file__).parents[2] / "common"
@@ -71,9 +73,27 @@ def test_bad_refresh_setting_exits_with_one_clear_line(audit_database_url, admin
         assert_one_clear_line(result, "rules error: TOOLGATE_RULES_REFRESH_SECONDS must be")
 
 
+def make_audit_table(name):
+    audit_conninfo = postgres_conninfo("toolgate_audit", os.environ["AUDIT_DB_PASSWORD"], name)
+    with psycopg.connect(audit_conninfo, autocommit=True) as audit:
+        audit.execute("SET search_path TO audit")
+        for migration in sorted(AUDIT_MIGRATIONS_FOLDER.glob("V*.sql")):
+            audit.execute(migration.read_text(encoding="utf-8"))
+
+
+def test_missing_audit_table_exits_with_one_clear_line(make_test_database):
+    # A toolgate database where audit-service has never run, so Flyway never
+    # made the audit table.
+    name = make_test_database("toolgate.sql")
+    url = postgres_conninfo("toolgate_gateway", os.environ["GATEWAY_DB_PASSWORD"], name)
+    result = run_gateway({"TOOLGATE_DATABASE_URL": url})
+    assert_one_clear_line(result, "audit log error: audit.audit_log is missing")
+
+
 def test_missing_admin_tables_exit_with_one_clear_line(make_test_database):
     # A toolgate database where admin-api has never run, so Flyway never made the tables.
     name = make_test_database("toolgate.sql")
+    make_audit_table(name)
     url = postgres_conninfo("toolgate_gateway", os.environ["GATEWAY_DB_PASSWORD"], name)
     result = run_gateway({"TOOLGATE_DATABASE_URL": url})
     assert_one_clear_line(result, "rules error: cannot read the agent rules")
@@ -119,7 +139,6 @@ def test_wrong_redis_password_exits_without_showing_it(audit_database_url):
     result = run_gateway({"TOOLGATE_DATABASE_URL": audit_database_url}, redis_url=wrong)
     assert_one_clear_line(result, "redis error: cannot reach Redis")
     assert "not-the-redis-password-" not in result.stderr
-
 
 
 def test_redis_password_that_breaks_the_address_exits_without_showing_it(audit_database_url):

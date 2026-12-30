@@ -16,7 +16,8 @@ from psycopg.conninfo import make_conninfo
 REPO_ROOT = Path(__file__).parent
 DB_FOLDER = REPO_ROOT / "db"
 MIGRATIONS_FOLDER = REPO_ROOT / "services" / "admin-api" / "src" / "main" / "resources" / "db" / "migration"
-ROLES = ["toolgate_gateway", "sql_reader", "toolgate_admin"]
+AUDIT_MIGRATIONS_FOLDER = REPO_ROOT / "services" / "audit-service" / "src" / "main" / "resources" / "db" / "migration"
+ROLES = ["toolgate_gateway", "sql_reader", "toolgate_admin", "toolgate_audit"]
 
 
 def load_dotenv() -> None:
@@ -113,9 +114,9 @@ def sql_server_on_test_shop(shop_database_url, monkeypatch):
 def toolgate_database(make_test_database) -> str:
     """A copy of the toolgate database: the audit log and the admin tables.
 
-    The admin tables come from the same Flyway files admin-api runs, applied
-    as toolgate_admin, the role admin-api logs in as. That way the gateway's
-    read rights come from the same default privileges as in production.
+    The tables come from the same Flyway files admin-api and audit-service
+    run, applied as the role each service logs in as. That way the gateway's
+    rights come from the same grants as in production.
     """
     name = make_test_database("toolgate.sql")
     admin_conninfo = postgres_conninfo("toolgate_admin", required_env("ADMIN_DB_PASSWORD"), name)
@@ -123,15 +124,20 @@ def toolgate_database(make_test_database) -> str:
         admin.execute("SET search_path TO admin")
         for migration in sorted(MIGRATIONS_FOLDER.glob("V*.sql")):
             admin.execute(migration.read_text(encoding="utf-8"))
+    audit_conninfo = postgres_conninfo("toolgate_audit", required_env("AUDIT_DB_PASSWORD"), name)
+    with psycopg.connect(audit_conninfo, autocommit=True) as audit:
+        audit.execute("SET search_path TO audit")
+        for migration in sorted(AUDIT_MIGRATIONS_FOLDER.glob("V*.sql")):
+            audit.execute(migration.read_text(encoding="utf-8"))
     return name
 
 
 @pytest.fixture
 def audit_database_url(toolgate_database, postgres_admin) -> str:
-    """An empty audit_log table for each test, reached as toolgate_gateway."""
+    """An empty audit.audit_log table for each test, reached as toolgate_gateway."""
     owner_conninfo = postgres_conninfo("postgres", required_env("POSTGRES_PASSWORD"), toolgate_database)
     with psycopg.connect(owner_conninfo, autocommit=True) as owner:
-        owner.execute("TRUNCATE audit_log RESTART IDENTITY")
+        owner.execute("TRUNCATE audit.audit_log RESTART IDENTITY")
     return postgres_conninfo("toolgate_gateway", required_env("GATEWAY_DB_PASSWORD"), toolgate_database)
 
 

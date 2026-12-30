@@ -52,6 +52,19 @@ request_ids = itertools.count(1)
 # limit for a tool call is 10 seconds, so 30 is plenty for a working one.
 CALL_TIMEOUT_SECONDS = 30
 
+# Every tool call the gateway answered over the whole run, ramp-up included.
+# Locust's own numbers start again after the ramp-up (--reset-stats), so they
+# can't be compared with the audit log, which must have one row per call
+# (the Step 12 done check). A call with no answer at all isn't counted here:
+# it may or may not have reached the gateway. Locust's agents take turns on
+# one thread (gevent), so adding to it needs no lock.
+answered_tool_call_total = 0
+
+
+def count_answered_tool_call():
+    global answered_tool_call_total
+    answered_tool_call_total = answered_tool_call_total + 1
+
 
 class McpAgent(HttpUser):
     abstract = True
@@ -79,6 +92,8 @@ class McpAgent(HttpUser):
         with self.client.post(
             "/mcp", data=body, headers=headers, name=label, catch_response=True, timeout=CALL_TIMEOUT_SECONDS
         ) as response:
+            if response.status_code != 0:
+                count_answered_tool_call()
             if should_be_refused:
                 verdict = mcp_calls.judge_refused_call(response.status_code, response.text)
             else:
@@ -169,6 +184,7 @@ def print_summary(environment, **kwargs):
         "p50_ms": total.get_response_time_percentile(0.50),
         "p99_ms": total.get_response_time_percentile(0.99),
         "max_ms": round(total.max_response_time),
+        "answered_tool_calls": answered_tool_call_total,
         "failures": failures,
     }
     print("LOADTEST_SUMMARY " + json.dumps(summary), flush=True)

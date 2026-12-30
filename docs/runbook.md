@@ -92,9 +92,12 @@ Severity: critical.
   `helm -n toolgate history toolgate` and `helm -n toolgate rollback toolgate <revision>`.
 - Postgres down (sql-server only): fix Postgres first; sql-server recovers by
   itself on the next call.
-- Redis down: `kubectl -n toolgate rollout restart deployment/redis`. The
-  gateway needs no restart; calls work again as soon as Redis answers. Rate
-  limit counts start fresh, so agents get a full bucket.
+- Redis down: `kubectl -n toolgate rollout restart statefulset/redis` (a
+  StatefulSet since Step 12). The gateway needs no restart; calls work again
+  as soon as Redis answers. Rate limit counts start fresh, so agents get a
+  full bucket. Audit events waiting in the stream survive the restart, in
+  Redis's append-only file; while Redis was down the gateway wrote audit rows
+  straight to Postgres.
 - No change needed in the gateway: it keeps the server's tool list while the
   server is down and forwards to it again as soon as it answers.
 
@@ -146,6 +149,80 @@ Severity: warning.
   running at the same time.
 
 **Done when** p99 is back under 500 ms and the alert has resolved.
+
+## ToolGateAuditBacklog
+
+**What it means.** Audit events are waiting in the Redis stream `audit`
+instead of being saved to Postgres, for 5 minutes in a row. One of three
+things:
+
+- more than 1,000 events are waiting and the number is still growing:
+  audit-service can't keep up, or it can't save;
+- audit-service reports a backlog of -1: it can't read Redis;
+- Prometheus has no audit-service numbers at all: it isn't running, so
+  nothing is saving the events.
+
+Tool calls still work: the gateway only puts events on the stream. But new
+rows don't reach the audit log, a reviewer's search misses them, and the
+stream grows in Redis's memory. Past 160 MB Redis refuses new writes; then the
+gateway writes audit rows straight to Postgres, but it also refuses every tool
+call, because rate limits need Redis.
+
+Severity: critical.
+
+**How to check.**
+
+1. Is audit-service running?
+
+   ```bash
+   kubectl -n toolgate get pods -l app=audit-service
+   kubectl -n toolgate logs deployment/audit-service --tail 50
+   ```
+
+   "could not save audit events, trying again" with a Postgres error means
+   it can't save: check Postgres (`kubectl -n toolgate get pods -l app=postgres`).
+   With a Redis error, check Redis (step 3).
+2. How big is the backlog, and is it moving? Run this twice, a minute apart:
+
+   ```bash
+   kubectl -n toolgate exec redis-0 -- redis-cli XLEN audit
+   kubectl -n toolgate exec redis-0 -- redis-cli XPENDING audit audit-service
+   ```
+
+   `XLEN` is every event not yet saved. `XPENDING` is the part already read
+   by audit-service but not saved; its first number staying the same for
+   minutes means a batch is failing on every try.
+3. Is Redis up, and how full is it?
+
+   ```bash
+   kubectl -n toolgate get pods -l app=redis
+   kubectl -n toolgate exec redis-0 -- redis-cli INFO memory | grep -E "used_memory_human|maxmemory_human"
+   ```
+4. Events audit-service couldn't save at all (a gateway bug) are in a second
+   stream, with the reason next to each:
+
+   ```bash
+   kubectl -n toolgate exec redis-0 -- redis-cli XLEN audit-dead
+   kubectl -n toolgate exec redis-0 -- redis-cli XRANGE audit-dead - + COUNT 5
+   ```
+
+**How to fix.**
+
+- audit-service not running or stuck: `kubectl -n toolgate rollout restart
+  deployment/audit-service`. A new pod takes back what the old one left
+  pending, once it has been idle 30 seconds, and saves it. Saving an event
+  twice makes no second row, so a restart is always safe.
+- Postgres down: fix Postgres. audit-service retries every second and
+  catches up by itself; events wait in Redis meanwhile.
+- Redis down: as in ToolGateFailingCalls above.
+- Falling behind under heavy load: give audit-service more CPU
+  (`auditService.resources` in `values.yaml`), or run a second copy
+  (`kubectl -n toolgate scale deployment/audit-service --replicas=2`). The two
+  share the work through the consumer group.
+- Never delete or trim the `audit` stream to make the alert stop: that throws
+  away audit rows nobody has saved.
+
+**Done when** `XLEN audit` is back near 0 and the alert resolves.
 
 ## After an incident
 

@@ -5,7 +5,8 @@
 # end up in this file, in Helm's release history or in git.
 
 # Made by k8s/up.sh from .env: POSTGRES_PASSWORD, GATEWAY_DB_PASSWORD,
-# SQL_READER_DB_PASSWORD, ADMIN_DB_PASSWORD, ADMIN_TOKEN and REDIS_PASSWORD.
+# SQL_READER_DB_PASSWORD, ADMIN_DB_PASSWORD, AUDIT_DB_PASSWORD, ADMIN_TOKEN,
+# AUDIT_TOKEN and REDIS_PASSWORD.
 secretName: toolgate-secrets
 # Made by k8s/up.sh from the db/ folder: the first-start script and the SQL
 # for the roles and databases. A chart can only read files inside its own
@@ -39,6 +40,11 @@ monitoring:
   latencyAlertSeconds: 0.5
   errorAlertRatio: 0.05
   alertFor: 2m
+  # The audit backlog alert: more than this many events waiting in Redis and
+  # still growing, for auditBacklogFor. Growing for 5 minutes, not 2, because
+  # a short burst of calls makes the backlog grow for a moment on its own.
+  auditBacklogAlert: 1000
+  auditBacklogFor: 5m
 
 # The tool servers. For each entry the chart makes a Deployment and a
 # Service, and adds the server to the gateway's settings as
@@ -129,6 +135,12 @@ adminApi:
     requests: {cpu: 100m, memory: 320Mi}
     limits: {cpu: "1", memory: 512Mi}
 
+auditService:
+  image: toolgate/audit-service:dev
+  resources:
+    requests: {cpu: 100m, memory: 320Mi}
+    limits: {cpu: "1", memory: 512Mi}
+
 postgres:
   image: postgres:18.7-alpine3.25@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
   storage: 1Gi
@@ -138,9 +150,22 @@ postgres:
 
 redis:
   image: redis:8.8.6-alpine@sha256:4b830f6ad71812b89ad3b7763b41db50258020b466deed3be33cfd60b40a0180
+  # The disk for the append-only file, which holds the audit events not yet
+  # saved to Postgres.
+  storage: 1Gi
+  # Redis refuses new writes past this, instead of growing until Kubernetes
+  # kills it for using too much memory. Then the gateway writes audit rows
+  # straight to Postgres (and refuses calls, since rate limits need Redis);
+  # the backlog alert fires long before. It leaves room under the limit
+  # for the copy Redis makes when it rewrites its append-only file.
+  maxMemory: 160mb
+  # Redis uses little CPU on average, but every tool call waits on it twice
+  # (the rate limit, then the audit event). When the node is busy, CPU is
+  # shared by request, and at 50m Redis waited its turn long enough for
+  # gateway calls to time out (Step 12 load test, docs/results.md).
   resources:
-    requests: {cpu: 50m, memory: 32Mi}
-    limits: {cpu: 500m, memory: 128Mi}
+    requests: {cpu: 250m, memory: 64Mi}
+    limits: {cpu: 500m, memory: 256Mi}
 
 # The Gateway API front door. Needs a Gateway API implementation in the
 # cluster; on kind that is cloud-provider-kind, which k8s/up.sh starts.

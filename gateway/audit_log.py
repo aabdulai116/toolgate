@@ -1,17 +1,28 @@
 """The audit log: one Postgres row for every tool call and every refused request.
 
 Tool inputs are never stored, because they can hold private data. Only their
-size in bytes is kept. The table is made by db/toolgate.sql.
+size in bytes is kept. The table, audit.audit_log, is made by audit-service
+(services/audit-service/src/main/resources/db/migration).
+
+Since Step 12 the gateway normally puts each entry on a Redis stream
+(audit_queue.py) and audit-service saves it. This module writes straight to
+Postgres, which the gateway does only when Redis can't take the entry.
 """
 
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 import psycopg
 from psycopg_pool import AsyncConnectionPool
 
+# ON CONFLICT DO NOTHING: audit-service may also save this entry if it reached
+# Redis after all (a timeout doesn't prove the XADD failed). The unique
+# call_id keeps that to one row.
 INSERT_ROW = """
-INSERT INTO audit_log (agent, method, tool, outcome, reason, duration_ms, input_bytes)
-VALUES (%s, %s, %s, %s, %s, %s, %s)
+INSERT INTO audit.audit_log (call_id, time, agent, method, tool, outcome, reason, duration_ms, input_bytes)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+ON CONFLICT (call_id) DO NOTHING
 """
 
 # The outcomes a row can have.
@@ -35,6 +46,10 @@ class AuditEntry:
     reason: str | None
     duration_ms: float
     input_bytes: int | None
+    # Set here, when the call ends, not by Postgres: the row may be saved a
+    # moment later, and its time must still be the time of the call.
+    call_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    time: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 def without_nul(text: str | None) -> str | None:
@@ -55,11 +70,15 @@ def check_connection(database_url: str) -> None:
     every call later."""
     try:
         with psycopg.connect(database_url, connect_timeout=CONNECT_TIMEOUT_SECONDS) as connection:
-            row = connection.execute("SELECT has_table_privilege('audit_log', 'INSERT')").fetchone()
+            row = connection.execute(
+                "SELECT to_regclass('audit.audit_log') IS NOT NULL AND has_table_privilege('audit.audit_log', 'INSERT')"
+            ).fetchone()
     except psycopg.Error as error:
         raise AuditLogError(f"cannot use the audit database: {error}") from None
     if not row[0]:
-        raise AuditLogError("the audit database user may not add rows to audit_log")
+        raise AuditLogError(
+            "audit.audit_log is missing or the audit database user may not add rows to it (audit-service makes it)"
+        )
 
 
 class AuditLog:
@@ -92,6 +111,8 @@ class AuditLog:
     async def write(self, entry: AuditEntry) -> None:
         await self.open()
         values = (
+            entry.call_id,
+            entry.time,
             without_nul(entry.agent),
             without_nul(entry.method),
             without_nul(entry.tool),
@@ -107,7 +128,7 @@ class AuditLog:
         """Every row, oldest first. For tests and for checking the log by hand."""
         await self.open()
         async with self.pool.connection() as connection:
-            cursor = await connection.execute("SELECT * FROM audit_log ORDER BY id")
+            cursor = await connection.execute("SELECT * FROM audit.audit_log ORDER BY id")
             names = []
             for column in cursor.description:
                 names.append(column.name)

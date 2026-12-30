@@ -1,4 +1,4 @@
-# Unit tests for the two alerts in charts/toolgate/templates/monitoring.yaml,
+# Unit tests for the three alerts in charts/toolgate/templates/monitoring.yaml,
 # run by k8s/check-chart.sh with Prometheus's own promtool. Each test feeds
 # made-up numbers in and checks when each alert fires.
 #
@@ -162,3 +162,80 @@ tests:
       - eval_time: 8m
         alertname: ToolGateSlowCalls
         exp_alerts: []
+
+  - name: an audit backlog that is large and growing fires after 5 minutes
+    interval: 15s
+    input_series:
+      - series: 'toolgate_audit_backlog{job="audit-service"}'
+        values: "2000+10x40"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ToolGateAuditBacklog
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ToolGateAuditBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: audit events are piling up in Redis instead of being saved
+              description: Backlog value 2280. Above 1000 means audit-service is falling behind; -1 means it cannot read Redis; 1 with no audit-service target means it is not running.
+              runbook: docs/runbook.md, "ToolGateAuditBacklog"
+
+  - name: a large audit backlog that isn't growing stays quiet
+    interval: 15s
+    input_series:
+      - series: 'toolgate_audit_backlog{job="audit-service"}'
+        values: "5000x40"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ToolGateAuditBacklog
+        exp_alerts: []
+
+  - name: a small audit backlog that is growing stays quiet
+    interval: 15s
+    input_series:
+      - series: 'toolgate_audit_backlog{job="audit-service"}'
+        values: "0+1x40"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: ToolGateAuditBacklog
+        exp_alerts: []
+
+  - name: audit-service unable to read Redis fires after 5 minutes
+    interval: 15s
+    input_series:
+      - series: 'toolgate_audit_backlog{job="audit-service"}'
+        values: "-1x40"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ToolGateAuditBacklog
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ToolGateAuditBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: audit events are piling up in Redis instead of being saved
+              description: Backlog value -1. Above 1000 means audit-service is falling behind; -1 means it cannot read Redis; 1 with no audit-service target means it is not running.
+              runbook: docs/runbook.md, "ToolGateAuditBacklog"
+
+  - name: no audit-service at all fires after 5 minutes
+    interval: 15s
+    input_series:
+      - series: 'toolgate_tool_calls_total{agent="analyst", tool="notes_search", outcome="allowed"}'
+        values: "0+10x40"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ToolGateAuditBacklog
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: ToolGateAuditBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: audit events are piling up in Redis instead of being saved
+              description: Backlog value 1. Above 1000 means audit-service is falling behind; -1 means it cannot read Redis; 1 with no audit-service target means it is not running.
+              runbook: docs/runbook.md, "ToolGateAuditBacklog"

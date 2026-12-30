@@ -73,6 +73,7 @@ expect_refused "a name of 64 characters" "must start with a lowercase letter" "$
 expect_refused "a name used twice" "used more than once" "$(server notes img 8001 python)
 $(server notes img 8002 python)"
 expect_refused "a name taken by ToolGate" "taken by another part" "$(server postgres img 8001 python)"
+expect_refused "the name audit-service" "taken by another part" "$(server audit-service img 8001 python)"
 expect_refused "a missing name" "must start with a lowercase letter" "  - {image: img, port: 8001, runtime: python}"
 expect_refused "a missing image" "needs an image" "  - {name: notes, port: 8001, runtime: python}"
 expect_refused "port 0" "needs a port number" "$(server notes img 0 python)"
@@ -86,7 +87,7 @@ expect_refused "an entry that isn't a mapping" "must be a mapping" "  - notes"
 # The gateway won't start with no tool servers, so the chart must not install that.
 expect_refused "an empty list" "at least one tool server" "  []"
 
-# The autoscaler's limits, given with --set. Kubernetes itself would refuse
+# Settings given with --set, starting with the autoscaler's limits. Kubernetes itself would refuse
 # these too, but only halfway through an install, with a less clear message.
 expect_refused_setting() {
   local description=$1
@@ -107,6 +108,11 @@ expect_refused_setting "an autoscaler minimum above its maximum" "maxReplicas mu
   --set gateway.autoscaling.minReplicas=6
 expect_refused_setting "an autoscaler CPU target of 0" "cpuUtilization must be at least 1" \
   --set gateway.autoscaling.cpuUtilization=0
+# redis.maxMemory goes into Redis's shell command line.
+expect_refused_setting "a Redis memory size with a shell command in it" "redis.maxMemory must be a size" \
+  --set 'redis.maxMemory=160mb; touch /tmp/x'
+expect_refused_setting "a Redis memory size of 0" "redis.maxMemory must be a size" \
+  --set redis.maxMemory=0mb
 
 # Every container needs CPU and memory requests and limits: without requests
 # the autoscaler can't work out how busy a pod is, and without limits one
