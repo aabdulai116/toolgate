@@ -1,5 +1,5 @@
 {{- /*
-What Prometheus collects from ToolGate, and the two alerts. Needs
+What Prometheus collects from ToolGate, and the three alerts. Needs
 kube-prometheus-stack installed first (k8s/up.sh does that), because it
 defines the ServiceMonitor and PrometheusRule types.
 
@@ -35,6 +35,22 @@ spec:
   selector:
     matchLabels:
       app: admin-api
+  endpoints:
+    - port: metrics
+      path: /actuator/prometheus
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: audit-service
+  namespace: {{ .Release.Namespace }}
+  labels:
+    release: {{ .Values.monitoring.release }}
+    {{- include "toolgate.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app: audit-service
   endpoints:
     - port: metrics
       path: /actuator/prometheus
@@ -107,4 +123,23 @@ spec:
             summary: more than {{ mulf .Values.monitoring.errorAlertRatio 100 }}% of tool calls are failing
             description: '{{ "{{" }} $value | humanizePercentage {{ "}}" }} of tool calls failed over the last minute.'
             runbook: docs/runbook.md, "ToolGateFailingCalls"
+        # Audit events waiting in Redis to be saved (Step 12). It fires when
+        # the backlog is large and still growing, when audit-service can't
+        # read Redis (it reports -1), or when there is no audit-service at
+        # all, since then nothing saves the events.
+        - alert: ToolGateAuditBacklog
+          expr: |
+            (
+              max(toolgate_audit_backlog) > {{ .Values.monitoring.auditBacklogAlert }}
+              and max(deriv(toolgate_audit_backlog[5m])) > 0
+            )
+            or max(toolgate_audit_backlog) < 0
+            or absent(toolgate_audit_backlog)
+          for: {{ .Values.monitoring.auditBacklogFor }}
+          labels:
+            severity: critical
+          annotations:
+            summary: audit events are piling up in Redis instead of being saved
+            description: 'Backlog value {{ "{{" }} $value {{ "}}" }}. Above {{ .Values.monitoring.auditBacklogAlert }} means audit-service is falling behind; -1 means it cannot read Redis; 1 with no audit-service target means it is not running.'
+            runbook: docs/runbook.md, "ToolGateAuditBacklog"
 {{- end }}

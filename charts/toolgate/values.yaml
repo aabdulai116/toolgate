@@ -40,6 +40,11 @@ monitoring:
   latencyAlertSeconds: 0.5
   errorAlertRatio: 0.05
   alertFor: 2m
+  # The audit backlog alert: more than this many events waiting in Redis and
+  # still growing, for auditBacklogFor. Growing for 5 minutes, not 2, because
+  # a short burst of calls makes the backlog grow for a moment on its own.
+  auditBacklogAlert: 1000
+  auditBacklogFor: 5m
 
 # The tool servers. For each entry the chart makes a Deployment and a
 # Service, and adds the server to the gateway's settings as
