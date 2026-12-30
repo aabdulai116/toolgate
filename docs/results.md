@@ -250,3 +250,22 @@ k8s/audit-kill-test.sh kill 50 3
 
 For "before", the Step 11 gateway was built from `main` in a separate worktree, loaded into kind, and switched to with `helm upgrade toolgate charts/toolgate -n toolgate --reuse-values --set gateway.image=toolgate/gateway:before`. A database made before Step 12 still has the old `public.audit_log` table, which the old gateway writes to.
 
+# After Step 12: new gateway copies get calls
+
+Found while rehearsing the demo (`scripts/demo.sh`, 100 agents for 3 minutes, starting from 1 gateway copy). The autoscaler went from 1 copy to 5, but the copies it added got no calls: every agent had connected to the first copy and kept that connection. Calls a second per copy, from Prometheus (`sum by (pod) (rate(toolgate_tool_calls_total[30s]))`):
+
+| | The first copy | Each copy the autoscaler added |
+|---|---|---|
+| Before the fix | 80 to 84, all of the traffic | 0, until the demo deleted the first copy and its agents reconnected |
+| After the fix | 70 to 88, then 15 to 27 once the others were ready | 7 to 9 in its first 20 seconds, then 16 to 24 |
+
+The fix closes each agent connection after 30 seconds (`docs/design.md`, "New copies get calls too"). The same demo run, one run each:
+
+| 100 agents, 3 minutes | Before | After |
+|---|---|---|
+| Failed calls (a copy deleted during the run) | 0 of 15,583 | 0 of 16,675 |
+| Calls a second | 91.2 | 97.6 |
+| p99, as the agents saw it | 1,600 ms | 220 ms |
+
+Step 11's numbers above stand: each of those runs started with the copies already running, so the load was already spread.
+

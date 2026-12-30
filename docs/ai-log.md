@@ -263,3 +263,15 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
 - In both crash runs nothing happened to be pending at the moment audit-service stopped, so the claim path was covered by the Java tests, not by the cluster run.
 - In Compose: a call with a wrong key went through Redis and audit-service into Postgres in about 0.14 seconds and was found through the API.
 - Bug check before the push: 287 Python tests at 80.72% coverage and ruff clean; audit-service 25 tests, admin-api 44, tickets-server 22, all with the coverage check met; all chart checks; shellcheck on the five cluster scripts; `k8s/check.sh` on the cluster passed. The audit-service image on the cluster during the crash tests did not yet have the two last fixes, which only touch events deleted by hand and searches with NUL.
+
+## After Step 12: the demo
+
+**What I asked:** A script for the demo video, a simple diagram and the top of the README, then rehearse it on the cluster before I record.
+
+**What it got wrong, or what we caught:**
+- Its first summary filter in `scripts/demo.sh` didn't match the load test's "tool calls answered" line; it fixed that before the first run.
+- The rehearsal showed a dip in calls when it deleted a gateway copy. Instead of calling it a measuring artifact, it broke the calls down per copy and found the real cause: the 4 copies the autoscaler added got no calls at all, because every agent kept its first connection. I chose to fix it in the gateway rather than record around it.
+- The new middleware broke two existing tests that reached inside the app; it changed how they unwrap it, not what they check.
+
+**How we checked:** 6 new tests, one through a real uvicorn server and socket showing the client reconnects; all 293 Python tests at 81.41% coverage. On the cluster, per-copy call rates from Prometheus before and after (in `docs/results.md`): new copies went from 0 calls to about the same share as the first, and the demo's load test had 0 failed calls with a copy deleted, at p99 220 ms against 1,600 ms before (one run each).
+
