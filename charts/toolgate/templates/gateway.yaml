@@ -1,10 +1,7 @@
 {{- /*
-The ToolGate gateway, the one part agents talk to. Two copies by default:
-if one pod dies, the other keeps serving while Kubernetes replaces it.
-
-Known gap until Step 11: each copy keeps its own rate limit counts in memory,
-so an agent whose calls land on both copies gets up to about twice its limit.
-See docs/design.md.
+The ToolGate gateway, the one part agents talk to. The autoscaler in
+gateway-autoscaler.yaml sets how many copies run; the copies share their rate
+limit counts through Redis.
 */ -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -15,7 +12,11 @@ metadata:
     app: gateway
     {{- include "toolgate.labels" . | nindent 4 }}
 spec:
+  {{- if not .Values.gateway.autoscaling.enabled }}
   replicas: {{ .Values.gateway.replicas }}
+  {{- end }}
+  {{- /* With the autoscaler on, the number is left out: otherwise every
+  "helm upgrade" would set it back and undo the autoscaler's choice. */}}
   selector:
     matchLabels:
       app: gateway
@@ -32,10 +33,15 @@ spec:
         {{- include "toolgate.imageIdAnnotation" (list . .Values.gateway.image) | nindent 8 }}
     spec:
       {{- include "toolgate.podSecurity" . | nindent 6 }}
+      # The gateway's 5 seconds of draining plus 20 to finish calls (see
+      # LAME_DUCK_SECONDS in gateway_server.py), with a little to spare.
+      terminationGracePeriodSeconds: 35
       containers:
         - name: gateway
           image: {{ .Values.gateway.image }}
           imagePullPolicy: {{ .Values.imagePullPolicy }}
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
           env:
             # Programs inside the cluster reach it as gateway:8000.
             - name: ALLOWED_HOSTS
@@ -44,6 +50,9 @@ spec:
             # $(NAME) is filled in by Kubernetes from the variable above.
             - name: TOOLGATE_DATABASE_URL
               value: postgresql://toolgate_gateway:$(GATEWAY_DB_PASSWORD)@postgres:5432/toolgate
+            {{- include "toolgate.secretEnv" (list . "REDIS_PASSWORD") | nindent 12 }}
+            - name: TOOLGATE_REDIS_URL
+              value: redis://:$(REDIS_PASSWORD)@redis:6379/0
             - name: METRICS_PORT
               value: {{ .Values.metricsPort | int | quote }}
           ports:

@@ -1,0 +1,41 @@
+{{- /*
+Adds gateway copies when they are busy and removes them when things calm
+down. "Busy" is CPU use as a share of the CPU each copy requests
+(gateway.resources.requests.cpu), read from metrics-server, which k8s/up.sh
+installs.
+*/ -}}
+{{- if .Values.gateway.autoscaling.enabled }}
+{{- $scaling := .Values.gateway.autoscaling }}
+{{- if lt (int $scaling.minReplicas) 1 }}
+{{- fail "gateway.autoscaling.minReplicas must be at least 1" }}
+{{- end }}
+{{- if lt (int $scaling.maxReplicas) (int $scaling.minReplicas) }}
+{{- fail "gateway.autoscaling.maxReplicas must be at least minReplicas" }}
+{{- end }}
+{{- /* Above 100 is allowed: a pod can use more CPU than it requests, up to its limit. */}}
+{{- if lt (int $scaling.cpuUtilization) 1 }}
+{{- fail "gateway.autoscaling.cpuUtilization must be at least 1" }}
+{{- end }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: gateway
+    {{- include "toolgate.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: gateway
+  minReplicas: {{ .Values.gateway.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.gateway.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.gateway.autoscaling.cpuUtilization }}
+{{- end }}

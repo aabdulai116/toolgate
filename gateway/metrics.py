@@ -76,6 +76,11 @@ class GatewayMetrics:
             ["server", "kind"],
             registry=self.registry,
         )
+        self.rate_limit_errors = Counter(
+            "toolgate_rate_limit_errors",
+            "Tool calls refused because Redis couldn't be asked for the rate limit.",
+            registry=self.registry,
+        )
 
     def record_call(self, agent: str, tool: str, outcome: str, seconds: float, forwarded: bool) -> None:
         self.tool_calls.labels(agent=agent, tool=tool, outcome=outcome).inc()
@@ -88,6 +93,9 @@ class GatewayMetrics:
         if reason not in BLOCKED_REASONS:
             raise ValueError(f"unexpected blocked reason {reason!r}")
         self.blocked_calls.labels(reason=reason).inc()
+
+    def record_rate_limit_error(self) -> None:
+        self.rate_limit_errors.inc()
 
     def record_upstream_error(self, server: str, kind: str) -> None:
         if kind not in UPSTREAM_ERROR_KINDS:

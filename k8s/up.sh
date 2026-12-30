@@ -35,7 +35,7 @@ CPK_IMAGE=registry.k8s.io/cloud-provider-kind/cloud-controller-manager:v0.12.0@s
 FRONT_DOOR_NAME=toolgate-front-door
 FRONT_DOOR_IMAGE=alpine/socat:1.8.1.3@sha256:c20bdf9720e300a0bf4995b28f795e45ff76ad1ad154a659e8e5f4e8e91e9ef6
 FRONT_DOOR_PORT=${FRONT_DOOR_PORT:-8080}
-SECRET_KEYS="POSTGRES_PASSWORD GATEWAY_DB_PASSWORD SQL_READER_DB_PASSWORD ADMIN_DB_PASSWORD ADMIN_TOKEN"
+SECRET_KEYS="POSTGRES_PASSWORD GATEWAY_DB_PASSWORD SQL_READER_DB_PASSWORD ADMIN_DB_PASSWORD ADMIN_TOKEN REDIS_PASSWORD"
 # Prometheus, Grafana and Alertmanager (Step 10), from the kube-prometheus-stack
 # chart. The SHA-256 is of the chart file, and the same file is attached to
 # the chart's GitHub release; the download is refused if it differs. (Helm 4
@@ -47,8 +47,17 @@ MONITORING_CHART_URL=oci://ghcr.io/prometheus-community/charts/kube-prometheus-s
 MONITORING_CHART_VERSION=96.11.1
 MONITORING_CHART_SHA256=1127cfb0cdc3615b8a60936d3001a1bc471fdec05eef4a299ef513e6eaf6ff6f
 MONITORING_CHART=.tools/charts/kube-prometheus-stack-$MONITORING_CHART_VERSION.tgz
+# metrics-server (Step 11), which the gateway's autoscaler reads CPU use from.
+# kind doesn't include it. The manifest's SHA-256 is the one GitHub lists for
+# the release file; the image is pinned by digest below.
+METRICS_SERVER_VERSION=v0.9.2
+METRICS_SERVER_URL=https://github.com/kubernetes-sigs/metrics-server/releases/download/$METRICS_SERVER_VERSION/components.yaml
+METRICS_SERVER_SHA256=2c8b89d78dadd8e0b73c8d00a684d5e5e067f622616ef0f6af9b0278638cf504
+METRICS_SERVER_MANIFEST=.tools/manifests/metrics-server-$METRICS_SERVER_VERSION.yaml
+METRICS_SERVER_IMAGE=registry.k8s.io/metrics-server/metrics-server:$METRICS_SERVER_VERSION
+METRICS_SERVER_DIGEST=sha256:4d9d1c00911c693b5c17f5306c76955822a9c4b822ae6e8d37ff6829b5eadbd1
 
-for tool in kind kubectl helm docker shasum; do
+for tool in kind kubectl helm docker shasum curl; do
   if ! command -v "$tool" >/dev/null; then
     echo "missing $tool: run scripts/install-k8s-tools.sh first (docker: start Colima)" >&2
     exit 1
@@ -169,6 +178,35 @@ grafana_line=$(env_line GRAFANA_ADMIN_PASSWORD)
 kubectl create secret generic grafana-admin --namespace "$MONITORING_NAMESPACE" --from-env-file="$SECRET_FILE" \
   --dry-run=client --output yaml | kubectl apply --server-side --force-conflicts -f -
 rm -f "$SECRET_FILE"
+
+echo "== metrics-server"
+if [ ! -f "$METRICS_SERVER_MANIFEST" ]; then
+  mkdir -p .tools/manifests
+  curl --fail --silent --show-error --location --output "$METRICS_SERVER_MANIFEST" "$METRICS_SERVER_URL"
+fi
+if ! echo "$METRICS_SERVER_SHA256  $METRICS_SERVER_MANIFEST" | shasum -a 256 --check --status; then
+  rm -f "$METRICS_SERVER_MANIFEST"
+  echo "the downloaded $METRICS_SERVER_MANIFEST doesn't match its pinned SHA-256; deleted it" >&2
+  exit 1
+fi
+# Two changes to the official file. The image gets its digest. And
+# --kubelet-insecure-tls, because kind's kubelet serves a certificate it
+# signed itself, which metrics-server can't check; this skips that check,
+# which is fine only on a local cluster (see design.md).
+METRICS_SERVER_CHANGED=$(awk -v image="$METRICS_SERVER_IMAGE" -v digest="$METRICS_SERVER_DIGEST" '
+  $1 == "image:" && $2 == image { sub(image, image "@" digest) }
+  { print }
+  $1 == "-" && $2 == "--metric-resolution=15s" { print "        - --kubelet-insecure-tls" }
+' "$METRICS_SERVER_MANIFEST")
+# If a later version changes the file's layout, stop instead of quietly
+# installing it without one of the two changes.
+if ! echo "$METRICS_SERVER_CHANGED" | grep -q -F "image: $METRICS_SERVER_IMAGE@$METRICS_SERVER_DIGEST" \
+  || ! echo "$METRICS_SERVER_CHANGED" | grep -q -F -- "- --kubelet-insecure-tls"; then
+  echo "couldn't make the two changes to $METRICS_SERVER_MANIFEST; see up.sh" >&2
+  exit 1
+fi
+echo "$METRICS_SERVER_CHANGED" | kubectl apply --server-side --force-conflicts -f -
+kubectl --namespace kube-system rollout status deployment/metrics-server --timeout=180s
 
 echo "== monitoring (Prometheus, Grafana, Alertmanager)"
 if [ ! -f "$MONITORING_CHART" ]; then

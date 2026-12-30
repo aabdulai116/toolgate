@@ -72,6 +72,30 @@ tests:
               description: 50% of tool calls failed over the last minute.
               runbook: docs/runbook.md, "ToolGateFailingCalls"
 
+  # Redis is down: the gateway refuses every call before forwarding it, so
+  # no tool server ever reports an error. There is no upstream error series
+  # at all, as on a real gateway that has never seen one.
+  - name: calls refused because Redis is down fire after 2 minutes
+    interval: 15s
+    input_series:
+      - series: 'toolgate_tool_calls_total{agent="analyst", tool="notes_search", outcome="error"}'
+        values: "0+10x40"
+      - series: 'toolgate_rate_limit_errors_total'
+        values: "0+10x40"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ToolGateFailingCalls
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ToolGateFailingCalls
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: more than 5% of tool calls are failing
+              description: 100% of tool calls failed over the last minute.
+              runbook: docs/runbook.md, "ToolGateFailingCalls"
+
   # 1 call in 100 fails: below the 5% line.
   - name: a few failures don't fire
     interval: 15s

@@ -86,6 +86,61 @@ expect_refused "an entry that isn't a mapping" "must be a mapping" "  - notes"
 # The gateway won't start with no tool servers, so the chart must not install that.
 expect_refused "an empty list" "at least one tool server" "  []"
 
+# The autoscaler's limits, given with --set. Kubernetes itself would refuse
+# these too, but only halfway through an install, with a less clear message.
+expect_refused_setting() {
+  local description=$1
+  local expected=$2
+  shift 2
+  local output
+  if output=$(helm template toolgate "$CHART" --namespace toolgate "$@" 2>&1); then
+    fail "$description: was accepted"
+  elif echo "$output" | grep -q -- "$expected"; then
+    pass "$description: refused"
+  else
+    fail "$description: refused, but with an unexpected message: $output"
+  fi
+}
+expect_refused_setting "an autoscaler minimum of 0" "minReplicas must be at least 1" \
+  --set gateway.autoscaling.minReplicas=0
+expect_refused_setting "an autoscaler minimum above its maximum" "maxReplicas must be at least minReplicas" \
+  --set gateway.autoscaling.minReplicas=6
+expect_refused_setting "an autoscaler CPU target of 0" "cpuUtilization must be at least 1" \
+  --set gateway.autoscaling.cpuUtilization=0
+
+# Every container needs CPU and memory requests and limits: without requests
+# the autoscaler can't work out how busy a pod is, and without limits one
+# runaway container can starve the rest of the node.
+helm template toolgate "$CHART" --namespace toolgate > "$WORK/all.yaml"
+if missing=$("$PYTHON" - "$WORK/all.yaml" <<'PYTHON_END'
+import sys
+
+import yaml
+
+missing = []
+with open(sys.argv[1]) as rendered:
+    for document in yaml.safe_load_all(rendered):
+        if not document or document.get("kind") not in ("Deployment", "StatefulSet", "DaemonSet", "Job"):
+            continue
+        pod = document["spec"]["template"]["spec"]
+        containers = pod.get("initContainers", []) + pod["containers"]
+        for container in containers:
+            resources = container.get("resources") or {}
+            for part in ("requests", "limits"):
+                amounts = resources.get(part) or {}
+                for amount in ("cpu", "memory"):
+                    if amount not in amounts:
+                        missing.append(f"{document['metadata']['name']}/{container['name']}: no {amount} {part}")
+print("\n".join(missing))
+sys.exit(1 if missing else 0)
+PYTHON_END
+); then
+  pass "every container has CPU and memory requests and limits"
+else
+  echo "$missing"
+  fail "every container has CPU and memory requests and limits"
+fi
+
 # The alert rules, as the chart renders them, against the made-up numbers in
 # k8s/alert-rules-test.yaml. promtool wants a plain rules file, so the
 # "groups" part is taken out of the PrometheusRule object first.

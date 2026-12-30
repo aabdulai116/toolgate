@@ -10,14 +10,17 @@ ignore = ["SIM117", "SIM113", "PLR1730"]
 [tool.pytest.ini_options]
 # Each server is a single module run as a script, so tests import it by
 # putting its folder on the path instead of packaging it.
-pythonpath = ["common", "servers/notes", "servers/sql", "gateway", "scripts"]
-testpaths = ["common", "servers", "gateway", "scripts"]
+pythonpath = ["common", "servers/notes", "servers/sql", "gateway", "scripts", "loadtest"]
+testpaths = ["common", "servers", "gateway", "scripts", "loadtest"]
 
 [tool.coverage.run]
 # Count only the real code, and every file of it, including files no test
 # imports (they show up as 0%). Tests themselves aren't counted.
-source = ["common", "gateway", "servers", "scripts"]
-omit = ["*/tests/*"]
+source = ["common", "gateway", "servers", "scripts", "loadtest"]
+# The locustfile needs Locust, which only its image has (loadtest/Dockerfile);
+# it is checked by running the load test. Its MCP code is in mcp_calls.py,
+# which is tested.
+omit = ["*/tests/*", "loadtest/locustfile.py"]
 
 [tool.coverage.report]
 show_missing = true

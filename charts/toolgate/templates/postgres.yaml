@@ -32,6 +32,8 @@ spec:
           # The official image starts as root to set up the data folder, then
           # runs Postgres as its own postgres user, as in Docker Compose.
           image: {{ .Values.postgres.image }}
+          resources:
+            {{- toYaml .Values.postgres.resources | nindent 12 }}
           env:
             {{- include "toolgate.secretEnv" (list . "POSTGRES_PASSWORD") | nindent 12 }}
             {{- include "toolgate.secretEnv" (list . "GATEWAY_DB_PASSWORD") | nindent 12 }}
