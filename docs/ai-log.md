@@ -251,6 +251,7 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
 - It ran `ruff format`, which this project doesn't use, and it changed 9 files it hadn't touched. It put them back exactly with git.
 - A real bug found by its own tests: if the stream or the group disappeared, audit-service would have failed on every round forever, because it remembered having made the group. It now makes it again after `NOGROUP`.
 - A second real bug, found while attacking the code: a pending event deleted from the stream by hand was sent to the dead stream as if the gateway had sent a broken event. A test showed it failing first, then passing with the fix.
+- A third real bug, found by sending bad input to the running API: a search with a NUL character answered 503, "the database is unavailable", because Postgres refused the query and the error handler took that for an outage. A monitor would have seen audit-service as down. Searches now write NUL as `\0`, the way events are saved, and a test showed the 503 first.
 - Several of its own test mistakes: a setup step deleted the consumer group the next test needed, and a helper used up the event it was meant to leave pending.
 - While splitting changes into commits, it staged the wrong parts of `values.yaml` once and had to redo the commit.
 - Its crash test script read audit-service's numbers from port 9090; the cluster uses 9000. It found that by running it.
@@ -261,4 +262,4 @@ Notes on how I used an AI coding assistant (Claude Code) on this project: what I
 - Done check, all in `docs/results.md`: p99 at 150 agents went from 1,100 ms to 830 ms as the agents saw it (middle of three runs each, taking turns on the same cluster). Deleting the audit-service pod under load: 8,004 calls answered, 8,004 rows, no doubles, nothing left in the stream. Killing its process: 8,117 and 8,117. A blocked `sql_query` call by the reader agent was found through `GET /audit`. **Step 12 passed**, apart from the green CI run on the pull request, which is still to come.
 - In both crash runs nothing happened to be pending at the moment audit-service stopped, so the claim path was covered by the Java tests, not by the cluster run.
 - In Compose: a call with a wrong key went through Redis and audit-service into Postgres in about 0.14 seconds and was found through the API.
-
+- Bug check before the push: 287 Python tests at 80.72% coverage and ruff clean; audit-service 25 tests, admin-api 44, tickets-server 22, all with the coverage check met; all chart checks; shellcheck on the five cluster scripts; `k8s/check.sh` on the cluster passed. The audit-service image on the cluster during the crash tests did not yet have the two last fixes, which only touch events deleted by hand and searches with NUL.
