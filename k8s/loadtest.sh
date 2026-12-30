@@ -251,6 +251,8 @@ print(f"agents: {summary['users']}")
 print(f"calls: {summary['requests']}, failed: {summary['failed']}")
 print(f"calls per second: {summary['calls_per_second']}")
 print(f"Locust p50: {summary['p50_ms']} ms, p99: {summary['p99_ms']} ms, slowest: {summary['max_ms']} ms")
+# Ramp-up included, unlike the numbers above: what the audit log should have.
+print(f"tool calls answered over the whole run: {summary['answered_tool_calls']}")
 for failure, count in summary["failures"].items():
     print(f"  failed {count}x: {failure}")
 PYTHON_END
