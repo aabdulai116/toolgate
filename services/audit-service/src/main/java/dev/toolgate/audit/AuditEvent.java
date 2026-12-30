@@ -51,7 +51,7 @@ public record AuditEvent(
 	// Postgres text can't hold the NUL character, and one in a batch would
 	// fail the whole batch on every retry. The gateway already replaces it;
 	// this is a second lock in case it ever doesn't.
-	private static String withoutNul(String text) {
+	static String withoutNul(String text) {
 		if (text == null) {
 			return null;
 		}

@@ -58,7 +58,10 @@ public class AuditController {
 			throw new BadRequestException("outcome must be allowed, blocked or error");
 		}
 		int pageSize = parseLimit(limit);
-		Search search = new Search(agent, tool, outcome, parseTime("from", from), parseTime("to", to),
+		// Saved events have NUL written as \0 (Postgres text can't hold it),
+		// so search for it the same way; sent as is, Postgres would refuse
+		// the query and the answer would wrongly say the database is down.
+		Search search = new Search(AuditEvent.withoutNul(agent), AuditEvent.withoutNul(tool), outcome, parseTime("from", from), parseTime("to", to),
 				parseCursor(cursor), pageSize);
 		List<Row> rows = store.search(search);
 		String next = null;

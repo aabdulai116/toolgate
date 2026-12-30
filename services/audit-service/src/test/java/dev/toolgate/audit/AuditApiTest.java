@@ -12,6 +12,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -98,6 +99,19 @@ class AuditApiTest {
 			.andExpect(jsonPath("$.items", hasSize(1)))
 			.andExpect(jsonPath("$.items[0].tool").value("sql_query"))
 			.andExpect(jsonPath("$.items[0].reason").value("not permitted"));
+	}
+
+	@Test
+	void aNulInASearchFindsTheRowsSavedWithIt() throws Exception {
+		// Postgres refuses NUL in text, so events are saved with it written as
+		// \0. A search with a NUL must find those rows, not look like an outage.
+		Map<String, String> fields = AuditStreamTest.gatewayEvent(UUID.randomUUID().toString(), "re\0ader", "notes\0search", "allowed");
+		store.saveAll(List.of(AuditEvent.fromFields(fields)));
+
+		mvc.perform(withToken(get("/audit").param("agent", "re\0ader").param("tool", "notes\0search")))
+			.andExpect(status().isOk())
+			.andExpect(jsonPath("$.items", hasSize(1)))
+			.andExpect(jsonPath("$.items[0].agent").value("re\\0ader"));
 	}
 
 	@Test
